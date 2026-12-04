@@ -212,6 +212,16 @@ pub trait Coordinator {
     fn idle_wake_pending(&self) -> bool {
         false
     }
+    /// The engine's base URL for the stream (keeping chain 1): the tender posts every
+    /// trial's row there. Default: the estate's env, as the coordinator reads it.
+    fn causal_base_url(&self) -> String {
+        std::env::var("GODON_CAUSAL_URL")
+            .unwrap_or_else(|_| "http://godon-godon-causal:9091".to_string())
+    }
+    /// The tender's group — the stream row's namespace. Default: the one group.
+    fn group_id(&self) -> String {
+        "default".to_string()
+    }
 }
 
 impl<C: Connect> Coordinator for ProbeCoordinator<C> {
@@ -244,6 +254,12 @@ impl<C: Connect> Coordinator for ProbeCoordinator<C> {
     }
     fn idle_wake_pending(&self) -> bool {
         ProbeCoordinator::idle_wake_pending(self)
+    }
+    fn causal_base_url(&self) -> String {
+        self.causal_url.clone()
+    }
+    fn group_id(&self) -> String {
+        self.group_id.clone()
     }
 }
 
@@ -550,6 +566,9 @@ pub struct WorkerDeps {
     pub shared_pool: Option<Arc<crate::ledger::ConnSlot>>,
     /// every internal sleep (retry ladders, bursts) — tests fast-forward
     pub sleeper: Arc<dyn Fn(f64) + Send + Sync>,
+    /// post every trial's row to the engine's stream (keeping chain 1): production yes,
+    /// tests no — the fakes count the engine calls they expect.
+    pub stream: bool,
 }
 impl WorkerDeps {
     /// Everything but the wmill client, from the environment exactly
@@ -584,6 +603,57 @@ impl WorkerDeps {
                 "postgresql://{user}:{pw}@{host}:{port}/archive_db"
             )))),
             sleeper: Arc::new(|secs: f64| std::thread::sleep(Duration::from_secs_f64(secs))),
+            stream: true,
+        }
+    }
+}
+
+/// The stream (keeping chain 1): every trial's row — time, the dials as applied, the
+/// readings, the state — posted to the engine's in-memory buffer, OFF the trial's path.
+/// A bounded channel to one thread that posts with a short timeout; a full channel or a
+/// failed post drops the row (a gap, logged at debug, never retried) — the fit tolerates
+/// gaps, the trial never waits. Nothing is logged per sample; the engine logs results
+/// and events, the capture snapshots the buffer.
+pub struct StreamPublisher {
+    tx: std::sync::mpsc::SyncSender<Value>,
+}
+
+impl StreamPublisher {
+    /// `None` when the thread cannot be spawned — the worker runs without the stream
+    /// (a side channel never takes the trial loop down).
+    pub fn start(http: Arc<dyn HttpTransport>, base_url: String) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(64);
+        let url = format!("{base_url}/stream");
+        match std::thread::Builder::new()
+            .name("stream-publisher".into())
+            .spawn(move || {
+                for row in rx {
+                    if let Err(e) = http.call("POST", &url, Some(&row), Duration::from_millis(200))
+                    {
+                        log::debug!("stream post failed ({e:?}) — row dropped");
+                    }
+                }
+            }) {
+            Ok(_handle) => Some(Self { tx }),
+            Err(e) => {
+                log::warn!("stream publisher not started ({e}) — running without the stream");
+                None
+            }
+        }
+    }
+
+    /// Never blocks: a full channel drops the row.
+    pub fn publish(&self, row: Value) {
+        if let Err(e) = self.tx.try_send(row) {
+            log::debug!("stream row dropped: {e}");
+        }
+    }
+}
+
+impl Clone for StreamPublisher {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
         }
     }
 }
@@ -621,6 +691,8 @@ pub struct Worker<K: Coordinator> {
     pub wmill: Arc<dyn Wmill>,
     pub http: Arc<dyn HttpTransport>,
     pub sleeper: Arc<dyn Fn(f64) + Send + Sync>,
+    /// the stream publisher (keeping chain 1) — None when the deps say no stream
+    pub stream: Option<StreamPublisher>,
     pub metrics: SystemtenderMetricsClient,
 
     pub target: Value,
@@ -788,6 +860,10 @@ impl<K: Coordinator> Worker<K> {
             systemtender_id: systemtender_id.clone(),
             ledger: ledger as Arc<dyn Ledger>,
             dials,
+            stream: deps
+                .stream
+                .then(|| StreamPublisher::start(deps.http.clone(), coordinator.causal_base_url()))
+                .flatten(),
             coordinator,
             own_db: deps.own_db.clone(),
             shared_db: deps.shared_db.clone(),
@@ -3082,6 +3158,41 @@ impl<K: Coordinator> Worker<K> {
                     Some(&phase),
                 );
             }
+            // The stream (keeping chain 1): every trial — parked, idle, holding, pushing —
+            // publishes its row to the engine's in-memory buffer, off this path: the trial's
+            // time, the dials as applied (the decision's params), the readings, the state.
+            // Parked and idle trials publish too: their readings are the resting stream.
+            // The row's shape is the engine's StreamRow (godon-causal src/stream_fit.rs):
+            // numeric dials and readings only — a list-valued param is not a dial column.
+            if let Some(stream) = &self.stream {
+                let numeric: fn(&Value) -> bool = |v| v.as_f64().is_some();
+                let dials: Map<String, Value> = decision
+                    .params
+                    .as_ref()
+                    .map(|p| {
+                        p.iter()
+                            .filter(|(_, v)| numeric(v))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let readings: Map<String, Value> = obj_readings
+                    .iter()
+                    .filter(|(_, v)| numeric(v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let now = chrono::Utc::now();
+                stream.publish(serde_json::json!({
+                    "group_id": self.coordinator.group_id(),
+                    "tender_id": self.systemtender_id,
+                    "trial": trial_number,
+                    "t": now.timestamp() as f64 + f64::from(now.timestamp_subsec_nanos()) / 1e9,
+                    "state": self.coordinator.get_state().as_str(),
+                    "dials": Value::Object(dials),
+                    "readings": Value::Object(readings),
+                    "lease_phase": obs_phase,
+                }));
+            }
         }
 
         // Guard (rung 7): no strategy stamp, no completion. (The rust
@@ -3787,6 +3898,7 @@ mod tests {
             remote_db: Arc::new(|_url: &str| Err(DbError::new("no remote db in unit tests"))),
             shared_pool: None,
             sleeper: Arc::new(|_s: f64| {}),
+            stream: false,
         };
         Worker::with_coordinator(config, deps, ledger, coord).unwrap()
     }
@@ -4380,6 +4492,7 @@ mod tests {
             remote_db: Arc::new(|_u: &str| Err(DbError::new("down"))),
             shared_pool: None,
             sleeper: Arc::new(|_s: f64| {}),
+            stream: false,
         };
         let err = match Worker::<FakeCoord>::with_coordinator(
             config,
@@ -5350,5 +5463,115 @@ mod watch_pacing_tests {
         let sleeps = Sleeps::default();
         let total = paced_watch_sleep(0.0, 0.5, &sleeps.sleeper(), || false);
         assert_eq!((total, sleeps.taken().len()), (0.0, 0));
+    }
+}
+
+#[cfg(test)]
+mod stream_publisher_tests {
+    use super::*;
+    use crate::walk_policy::{HttpError, HttpTransport};
+
+    /// Records every call the publisher makes; an optional per-call sleep makes the
+    /// consumer slow so "never blocks" can be shown.
+    struct Recorder {
+        calls: Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
+        sleep_ms: u64,
+    }
+
+    impl HttpTransport for Recorder {
+        fn call(
+            &self,
+            method: &str,
+            url: &str,
+            payload: Option<&Value>,
+            _timeout: Duration,
+        ) -> Result<Value, HttpError> {
+            if self.sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+            }
+            self.calls.lock().unwrap().push((
+                method.to_string(),
+                url.to_string(),
+                payload.cloned().unwrap_or(Value::Null),
+            ));
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    #[test]
+    fn a_published_row_reaches_the_engine_stream_endpoint_with_the_row_shape() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let publisher = StreamPublisher::start(
+            Arc::new(Recorder {
+                calls: calls.clone(),
+                sleep_ms: 0,
+            }),
+            "http://causal.test".to_string(),
+        )
+        .expect("the publisher thread starts in a test");
+        publisher.publish(serde_json::json!({
+            "group_id": "default", "tender_id": "T", "trial": 7, "t": 1.5,
+            "state": "hold", "dials": {"param_0": 50.0}, "readings": {"objective_0": 0.1},
+            "lease_phase": null,
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "http://causal.test/stream");
+        let row = &calls[0].2;
+        for field in [
+            "group_id",
+            "tender_id",
+            "trial",
+            "t",
+            "state",
+            "dials",
+            "readings",
+            "lease_phase",
+        ] {
+            assert!(row.get(field).is_some(), "the row carries {field}");
+        }
+        assert_eq!(row["dials"]["param_0"].as_f64(), Some(50.0));
+    }
+
+    #[test]
+    fn publishing_never_blocks_and_a_slow_consumer_loses_rows_rather_than_the_trial() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let publisher = StreamPublisher::start(
+            Arc::new(Recorder {
+                calls: calls.clone(),
+                sleep_ms: 20,
+            }),
+            "http://causal.test".to_string(),
+        )
+        .expect("the publisher thread starts in a test");
+        let t0 = std::time::Instant::now();
+        for i in 0..500 {
+            publisher.publish(serde_json::json!({ "trial": i }));
+        }
+        let spent = t0.elapsed();
+        assert!(
+            spent < Duration::from_millis(500),
+            "500 publishes took {spent:?}"
+        );
+        // the consumer keeps draining the ≤ 64 rows the channel held, then idles: the
+        // rest were dropped, not waited for
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if calls.lock().unwrap().len() >= 65 || std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        let n = calls.lock().unwrap().len();
+        assert!(
+            n > 0 && n < 500,
+            "{n} rows reached the engine; the others were dropped, not waited for"
+        );
+        drop(publisher);
     }
 }
