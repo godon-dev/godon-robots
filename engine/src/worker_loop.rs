@@ -36,6 +36,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -658,6 +660,149 @@ impl Clone for StreamPublisher {
     }
 }
 
+/// The state publish (the 2026-12-05 cure): the tender's state — total trials, the
+/// strategies run, the wish, the seek spend — handed to a background thread instead
+/// of waited for on the trial's path. Until then every 5-trial block called
+/// `Wmill::set_state` synchronously (two HTTP calls through the windmill worker into
+/// its postgres, a 5 s timeout and a retry ladder that sleeps): a slow platform
+/// stalled the trial with it (the estate's rooms paused 5–7 s on single tenders with
+/// the publish's own statements in the workers' slow-write log). A slot, not a queue:
+/// while a publish is in flight newer states REPLACE the pending one, so the next
+/// publish sends the latest state and a slow windmill coalesces refreshes instead of
+/// stacking them. The thread calls the same `Wmill::set_state` (its retries intact); a
+/// failure is logged and the next due refresh retries (within a hundred trials or a
+/// minute), as the synchronous path did. The
+/// trial never waits; `flush` gives the last state a bounded wait at shutdown.
+/// The windmill state publish goes out at most this often by trial count (the block
+/// passes its count; the boot and the run's end force it).
+pub const STATE_PUBLISH_EVERY_TRIALS: i64 = 100;
+/// ... or this often by time, whichever comes first — the job page stays current
+/// within the minute while the writes to windmill drop to a twentieth.
+pub const STATE_PUBLISH_EVERY: Duration = Duration::from_secs(60);
+
+/// The display cadence: due on the first refresh, then every `STATE_PUBLISH_EVERY_TRIALS`
+/// trials or every `STATE_PUBLISH_EVERY`, whichever comes first. A count that went
+/// backwards (a fresh ledger under the same tender) is not due on the count clause alone.
+fn state_publish_due(prev: Option<(i64, Instant)>, count: i64, now: Instant) -> bool {
+    match prev {
+        None => true,
+        Some((at_count, at)) => {
+            count.saturating_sub(at_count) >= STATE_PUBLISH_EVERY_TRIALS
+                || now.saturating_duration_since(at) >= STATE_PUBLISH_EVERY
+        }
+    }
+}
+
+pub struct StatePublisher {
+    slot: Arc<(Mutex<PublishSlot>, Condvar)>,
+}
+
+#[derive(Default)]
+struct PublishSlot {
+    pending: Option<Value>,
+    /// a publish is being made right now (the state is out of the slot)
+    in_flight: bool,
+    stop: bool,
+}
+
+impl StatePublisher {
+    /// `None` when the thread cannot be spawned — the worker then publishes on the
+    /// trial's path as before (a side channel never takes the trial loop down).
+    pub fn start(wmill: Arc<dyn Wmill>) -> Option<Self> {
+        let shared = Arc::new((Mutex::new(PublishSlot::default()), Condvar::new()));
+        let thread_shared = shared.clone();
+        match std::thread::Builder::new()
+            .name("state-publisher".into())
+            .spawn(move || {
+                let (lock, cv) = &*thread_shared;
+                loop {
+                    let mut slot = lock.lock().unwrap();
+                    while slot.pending.is_none() && !slot.stop {
+                        slot = cv.wait(slot).unwrap();
+                    }
+                    let Some(state) = slot.pending.take() else {
+                        break; // stop asked and nothing pending
+                    };
+                    slot.in_flight = true;
+                    cv.notify_all();
+                    drop(slot);
+                    let outcome = wmill.set_state(&state);
+                    let mut slot = lock.lock().unwrap();
+                    slot.in_flight = false;
+                    cv.notify_all();
+                    drop(slot);
+                    if let Err(e) = outcome {
+                        log::warn!(
+                            "state publish failed (skipped; the next due refresh retries): {e}"
+                        );
+                    }
+                }
+            }) {
+            Ok(_) => Some(Self { slot: shared }),
+            Err(e) => {
+                log::warn!("state publisher not started ({e}) — publishing on the trial's path");
+                None
+            }
+        }
+    }
+
+    /// Never blocks on windmill: the state takes the slot and the thread is woken.
+    pub fn publish(&self, state: Value) {
+        let (lock, cv) = &*self.slot;
+        let mut slot = lock.lock().unwrap();
+        slot.pending = Some(state);
+        cv.notify_all();
+    }
+
+    /// Wait, bounded, until the pending state and the one in flight have been
+    /// published — the shutdown path's one wait. `true` when nothing is left;
+    /// `false` at the deadline, or at once when the thread has been stopped.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.slot;
+        let mut slot = lock.lock().unwrap();
+        if slot.stop {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while slot.pending.is_some() || slot.in_flight {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = cv.wait_timeout(slot, deadline - now).unwrap();
+            slot = guard;
+            if slot.stop && !slot.in_flight {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A publish is being made right now (tests wait on it to order their hand-offs).
+    #[cfg(test)]
+    pub(crate) fn is_publishing(&self) -> bool {
+        self.slot.0.lock().unwrap().in_flight
+    }
+
+    /// Ask the thread to leave: the publish in flight and one further pending state
+    /// (the latest) still complete — the state lands, nothing is dropped that was
+    /// handed over before the stop — and only `flush` waits for that; the process
+    /// exit reaps the thread otherwise. `publish` after a stop parks the state in a
+    /// slot nobody drains; `flush` then answers `false` at once.
+    fn stop(&self) {
+        let (lock, cv) = &*self.slot;
+        let mut slot = lock.lock().unwrap();
+        slot.stop = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for StatePublisher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// The held wish (steer mode): adopted at the pulse, held at the
 /// planned value, released to neutral. The python dict's `param` /
 /// `setting` placeholders (always None outside legacy shapes) are
@@ -693,6 +838,11 @@ pub struct Worker<K: Coordinator> {
     pub sleeper: Arc<dyn Fn(f64) + Send + Sync>,
     /// the stream publisher (keeping chain 1) — None when the deps say no stream
     pub stream: Option<StreamPublisher>,
+    /// the state publisher (2026-12-05) — None when its thread could not start (then
+    /// the publish runs on the trial's path as before)
+    pub state_pub: Option<StatePublisher>,
+    /// the last windmill state publish: (the count it carried, when) — the cadence
+    pub state_published: Option<(i64, Instant)>,
     pub metrics: SystemtenderMetricsClient,
 
     pub target: Value,
@@ -864,6 +1014,8 @@ impl<K: Coordinator> Worker<K> {
                 .stream
                 .then(|| StreamPublisher::start(deps.http.clone(), coordinator.causal_base_url()))
                 .flatten(),
+            state_pub: StatePublisher::start(deps.wmill.clone()),
+            state_published: None,
             coordinator,
             own_db: deps.own_db.clone(),
             shared_db: deps.shared_db.clone(),
@@ -2269,13 +2421,17 @@ impl<K: Coordinator> Worker<K> {
 
     pub fn update_state(&mut self) -> Result<(), String> {
         let count = self.ledger.count().map_err(|e| e.to_string())?;
-        self.update_state_with(count)
+        self.update_state_with(count, true)
     }
 
     /// The state refresh with the count ALREADY IN HAND — the 5-trial
     /// block counts once for the gauge and the state both (the census:
-    /// the old shape read the same COUNT(*) twice per block).
-    fn update_state_with(&mut self, count: i64) -> Result<(), String> {
+    /// the old shape read the same COUNT(*) twice per block). `force`
+    /// publishes whatever the cadence says (the boot, the run's end);
+    /// the block passes `false` and the windmill publish goes out every
+    /// [`STATE_PUBLISH_EVERY_TRIALS`] trials or [`STATE_PUBLISH_EVERY`],
+    /// whichever comes first — the instruments stamp rides every block.
+    fn update_state_with(&mut self, count: i64, force: bool) -> Result<(), String> {
         let state = json!({
             "systemtender_id": self.systemtender_id,
             "total_trials": count,
@@ -2292,11 +2448,37 @@ impl<K: Coordinator> Worker<K> {
         // write (heartbeat, standing params, instrument stamps): log,
         // skip, retry next refresh. The transport retries blips; only
         // the escalation to tender death was wrong.
-        if let Err(e) = self.wmill.set_state(&state) {
-            log::warn!("state publish failed (skipped; next refresh retries): {e}");
+        // 2026-12-05: the publish is the background thread's — the trial
+        // hands the state over and never waits for windmill; the display
+        // cadence is a hundred trials or a minute (nothing in the estate
+        // reads the resource; windmill's job page shows it).
+        let due = force || state_publish_due(self.state_published, count, Instant::now());
+        if due {
+            match &self.state_pub {
+                Some(publisher) => publisher.publish(state.clone()),
+                None => {
+                    if let Err(e) = self.wmill.set_state(&state) {
+                        log::warn!(
+                            "state publish failed (skipped; the next due refresh retries): {e}"
+                        );
+                    }
+                }
+            }
+            self.state_published = Some((count, Instant::now()));
         }
         self.stamp_instruments(&state);
         Ok(())
+    }
+
+    /// The run's one wait on the state publish: the final state gets a
+    /// bounded chance to land before the process leaves (the thread is
+    /// stopped by the publisher's drop after it).
+    fn flush_state(&self) {
+        if let Some(publisher) = &self.state_pub {
+            if !publisher.flush(Duration::from_secs(2)) {
+                log::info!("final state publish still pending after 2 s — leaving");
+            }
+        }
     }
 
     /// The rung-7 field-sets, stamped where the estate reads them: one
@@ -2558,6 +2740,8 @@ impl<K: Coordinator> Worker<K> {
                 );
             }
         }
+        // the final state gets its bounded chance to land before the process leaves
+        self.flush_state();
         result
     }
 
@@ -2629,7 +2813,7 @@ impl<K: Coordinator> Worker<K> {
                     if (*trial_count).is_multiple_of(5) {
                         self.heartbeat_interference();
                         let count = self.ledger.count().map_err(|er| er.to_string())?;
-                        self.update_state_with(count)?;
+                        self.update_state_with(count, false)?;
                         self.metrics.set_total_trials(count);
                         // best-check rides the block too (the census:
                         // was a store read after EVERY success feeding
@@ -3530,7 +3714,7 @@ mod tests {
     use crate::walk_policy::HttpError;
     use serde_json::json;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
 
     // ─── the fakes (the python tests' patch surfaces, one level down) ──
 
@@ -3775,6 +3959,9 @@ mod tests {
         scripts: Arc<Mutex<VecDeque<Result<Value, String>>>>,
         states: Arc<Mutex<Vec<Value>>>,
         state_err: Arc<Mutex<Option<String>>>,
+        /// a gate `set_state` waits behind while closed (open by default): the
+        /// slow-windmill shape of the 2026-12-05 cure's tests
+        gate: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl FakeWmill {
@@ -3785,10 +3972,29 @@ mod tests {
                 scripts: Arc::new(Mutex::new(scripts.into())),
                 states: Arc::new(Mutex::new(Vec::new())),
                 state_err: Arc::new(Mutex::new(None)),
+                gate: Arc::new((Mutex::new(true), Condvar::new())),
             }
         }
         fn set_state_err(&self, e: Option<String>) {
             *self.state_err.lock().unwrap() = e;
+        }
+        /// close the gate: the next `set_state` blocks until `release_set_state`
+        fn hold_set_state(&self) {
+            let (lock, _) = &*self.gate;
+            *lock.lock().unwrap() = false;
+        }
+        fn release_set_state(&self) {
+            let (lock, cv) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        fn states_sent(&self) -> Vec<i64> {
+            self.states
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s["total_trials"].as_i64().unwrap_or(-1))
+                .collect()
         }
     }
 
@@ -3803,6 +4009,13 @@ mod tests {
                 .unwrap_or(Ok(json!({"status": "completed"})))
         }
         fn set_state(&self, state: &Value) -> Result<(), String> {
+            {
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
             self.states.lock().unwrap().push(state.clone());
             match self.state_err.lock().unwrap().clone() {
                 Some(e) => Err(e),
@@ -4432,9 +4645,160 @@ mod tests {
         );
         w.update_state()
             .expect("a spent state publish must not kill the run");
+        w.flush_state();
         assert!(
             !handle.states.lock().unwrap().is_empty(),
             "the refresh still built and attempted the publish"
+        );
+    }
+
+    /// Wait, bounded, until the publisher has a publish in flight — the
+    /// tests order their hand-offs behind it.
+    fn wait_publishing(publisher: &StatePublisher) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !publisher.is_publishing() {
+            assert!(
+                Instant::now() < deadline,
+                "the publisher never took the state"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn state_publish_hands_off_and_never_waits_for_a_slow_windmill() {
+        // 2026-12-05: the estate's rooms paused 5–7 s on single tenders with the
+        // state publish's own statements in the windmill workers' slow-write log —
+        // the 5-trial block waited for windmill's postgres. The publish is the
+        // thread's now: the hand-off returns at once while windmill is blocked, and
+        // while a publish is in flight newer states REPLACE the pending one (a slot,
+        // not a queue) — the latest lands, the middle ones coalesce.
+        let wmill = FakeWmill::new(vec![]);
+        wmill.hold_set_state();
+        let publisher = StatePublisher::start(Arc::new(wmill.clone())).expect("the thread starts");
+        publisher.publish(json!({"total_trials": 5}));
+        wait_publishing(&publisher);
+        let t0 = Instant::now();
+        publisher.publish(json!({"total_trials": 10}));
+        publisher.publish(json!({"total_trials": 15}));
+        let waited = t0.elapsed();
+        assert!(
+            waited < Duration::from_millis(500),
+            "two hand-offs behind a blocked windmill took {waited:?} — the trial path waited"
+        );
+        assert!(
+            !publisher.flush(Duration::from_millis(200)),
+            "still blocked: the flush must wait, bounded"
+        );
+        wmill.release_set_state();
+        assert!(
+            publisher.flush(Duration::from_secs(5)),
+            "the pending state lands once windmill answers"
+        );
+        assert_eq!(
+            wmill.states_sent(),
+            vec![5, 15],
+            "the first in flight, the latest pending — the middle one coalesced"
+        );
+    }
+
+    #[test]
+    fn state_publish_failure_is_logged_and_the_next_refresh_retries() {
+        // robots#303's rule holds on the thread: a spent set_state never takes
+        // the tender down; the next refresh retries.
+        let wmill = FakeWmill::new(vec![]);
+        wmill.set_state_err(Some("windmill unreachable".to_string()));
+        let publisher = StatePublisher::start(Arc::new(wmill.clone())).expect("the thread starts");
+        publisher.publish(json!({"total_trials": 5}));
+        assert!(publisher.flush(Duration::from_secs(5)));
+        assert_eq!(
+            wmill.states_sent(),
+            vec![5],
+            "the failed publish was attempted"
+        );
+        wmill.set_state_err(None);
+        publisher.publish(json!({"total_trials": 10}));
+        assert!(publisher.flush(Duration::from_secs(5)));
+        assert_eq!(
+            wmill.states_sent(),
+            vec![5, 10],
+            "the next refresh went out"
+        );
+    }
+
+    #[test]
+    fn state_publish_goes_out_by_cadence_and_always_when_forced() {
+        // The block's refresh publishes every hundred trials or a minute (nothing
+        // in the estate reads the resource; windmill's job page shows it); the boot
+        // and the run's end force it. The instruments stamp rides every block.
+        let ledger = Arc::new(FakeLedger::new());
+        let wmill = FakeWmill::new(vec![]);
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger,
+            FakeCoord::new(vec![], vec![]),
+            wmill.clone(),
+            BTreeMap::new(),
+        );
+        // The constructor's forced boot publish (total_trials 0) has landed; drain it
+        // and forget its stamp so the scenario starts at the first refresh.
+        w.flush_state();
+        wmill.states.lock().unwrap().clear();
+        w.state_published = None;
+        w.update_state_with(5, false).unwrap();
+        w.flush_state();
+        assert_eq!(wmill.states_sent(), vec![5], "the first refresh is due");
+        w.update_state_with(10, false).unwrap();
+        w.update_state_with(50, false).unwrap();
+        w.flush_state();
+        assert_eq!(
+            wmill.states_sent(),
+            vec![5],
+            "within the cadence: nothing sent"
+        );
+        w.update_state_with(105, false).unwrap();
+        w.flush_state();
+        assert_eq!(
+            wmill.states_sent(),
+            vec![5, 105],
+            "a hundred trials later: sent"
+        );
+        w.update_state_with(106, true).unwrap();
+        w.flush_state();
+        assert_eq!(wmill.states_sent(), vec![5, 105, 106], "forced: sent");
+    }
+
+    #[test]
+    fn state_publish_cadence_is_by_count_or_time_and_never_on_a_backwards_count_alone() {
+        let t0 = Instant::now();
+        assert!(state_publish_due(None, 0, t0), "the first refresh is due");
+        assert!(
+            !state_publish_due(Some((100, t0)), 199, t0 + Duration::from_secs(1)),
+            "ninety-nine trials: not due"
+        );
+        assert!(
+            state_publish_due(Some((100, t0)), 200, t0 + Duration::from_secs(1)),
+            "a hundred trials: due"
+        );
+        assert!(
+            !state_publish_due(
+                Some((100, t0)),
+                150,
+                t0 + STATE_PUBLISH_EVERY - Duration::from_millis(1)
+            ),
+            "just under a minute: not due"
+        );
+        assert!(
+            state_publish_due(Some((100, t0)), 150, t0 + STATE_PUBLISH_EVERY),
+            "a minute: due"
+        );
+        assert!(
+            !state_publish_due(Some((100, t0)), 3, t0 + Duration::from_secs(1)),
+            "a count that went backwards is not due on the count clause alone"
+        );
+        assert!(
+            state_publish_due(Some((100, t0)), 3, t0 + STATE_PUBLISH_EVERY),
+            "... but the time clause still fires"
         );
     }
 
