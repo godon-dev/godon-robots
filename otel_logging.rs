@@ -12,7 +12,11 @@
 //! failures drop in the background — the door never waits on
 //! telemetry. The exit path (emit_result) flushes the provider:
 //! the batch timer thread dies with the process, and python's
-//! atexit hook is this half.
+//! atexit hook is this half. ONE filter decides for both sinks:
+//! the stderr tier's (RUST_LOG, `info` when unset) — the collector
+//! tier ships what the stderr tier prints, and the facade's ceiling
+//! is the highest level that filter names. Debug on demand, then,
+//! is a RUST_LOG directive, never a collector-side drop.
 
 use std::sync::OnceLock;
 
@@ -30,7 +34,10 @@ static LOGGER_PROVIDER: OnceLock<SdkLoggerProvider> = OnceLock::new();
 
 /// One `log` facade, two sinks: stderr keeps the windmill job log
 /// alive, the bridge carries the same records to loki via the
-/// collector. Neither sink sees the other fail.
+/// collector. Neither sink sees the other fail. The stderr tier's
+/// filter stands for both: the bridge's own `enabled` asks the
+/// provider, which answers yes to every record from outside the
+/// otel pipeline itself.
 struct FanOutLogger {
     stderr: env_logger::Logger,
     otel: OpenTelemetryLogBridge<SdkLoggerProvider, SdkLogger>,
@@ -43,16 +50,25 @@ impl FanOutLogger {
             otel: OpenTelemetryLogBridge::new(provider),
         }
     }
+
+    /// The highest level the stderr tier's filter names — the
+    /// facade's ceiling: a level no directive names is never
+    /// formatted for either sink.
+    fn ceiling(&self) -> log::LevelFilter {
+        self.stderr.filter()
+    }
 }
 
 impl Log for FanOutLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        self.stderr.enabled(metadata) || self.otel.enabled(metadata)
+        self.stderr.enabled(metadata)
     }
 
     fn log(&self, record: &Record) {
-        self.stderr.log(record);
-        self.otel.log(record);
+        if self.stderr.matches(record) {
+            self.stderr.log(record);
+            self.otel.log(record);
+        }
     }
 
     fn flush(&self) {
@@ -87,9 +103,10 @@ pub fn init_telemetry() {
 
     let stderr =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
-    let logger = Box::new(FanOutLogger::new(stderr, provider));
-    log::set_boxed_logger(logger).expect("install the fan-out logger");
-    log::set_max_level(log::LevelFilter::Debug);
+    let logger = FanOutLogger::new(stderr, provider);
+    let ceiling = logger.ceiling();
+    log::set_boxed_logger(Box::new(logger)).expect("install the fan-out logger");
+    log::set_max_level(ceiling);
 }
 
 /// Flush pending records to the collector before the process exits.
@@ -247,8 +264,8 @@ mod tests {
     fn the_ceiling_is_the_filter_s_not_always_debug() {
         let exporter = CapturingExporter::default();
         let (logger, _provider) = logger_under(CHART_FILTER, &exporter);
-        assert_eq!(logger.stderr.filter(), LevelFilter::Debug);
+        assert_eq!(logger.ceiling(), LevelFilter::Debug);
         let (logger, _provider) = logger_under("info", &exporter);
-        assert_eq!(logger.stderr.filter(), LevelFilter::Info);
+        assert_eq!(logger.ceiling(), LevelFilter::Info);
     }
 }
