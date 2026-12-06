@@ -15,7 +15,8 @@ path = "main.rs"
 [dependencies]
 serde_json = "1"
 # diagnostics: two tiers - regular records always log, intense detail
-# (per-probe, per-sample) sits behind RUST_LOG=debug; the result stays
+# (per-probe, per-sample) sits behind the log filter (GODON_ENGINE_LOG,
+# else RUST_LOG) at debug; the result stays
 # stdout-only
 log = "0.4"
 env_logger = "0.11"

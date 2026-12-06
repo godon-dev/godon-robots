@@ -16,7 +16,8 @@ use crate::router::run_platform_job;
 
 fn main() {
     // Two tiers of diagnostics, two sinks: the same `log` records go
-    // to stderr (the windmill job log, tiers per RUST_LOG) and to
+    // to stderr (the windmill job log, tiers per GODON_ENGINE_LOG,
+    // else RUST_LOG) and to
     // loki via the otel collector — the engine's wire, the same
     // bridge the controller ships. The result JSON on stdout is
     // untouched.
