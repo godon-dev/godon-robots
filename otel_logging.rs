@@ -12,11 +12,15 @@
 //! failures drop in the background — the door never waits on
 //! telemetry. The exit path (emit_result) flushes the provider:
 //! the batch timer thread dies with the process, and python's
-//! atexit hook is this half. ONE filter decides for both sinks:
-//! the stderr tier's (RUST_LOG, `info` when unset) — the collector
-//! tier ships what the stderr tier prints, and the facade's ceiling
-//! is the highest level that filter names. Debug on demand, then,
-//! is a RUST_LOG directive, never a collector-side drop.
+//! atexit hook is this half. ONE filter decides for both sinks, the
+//! stderr tier's — the collector tier ships what the stderr tier
+//! prints, and the facade's ceiling is the highest level that filter
+//! names. Debug on demand, then, is a filter directive, never a
+//! collector-side drop. The filter is read from GODON_ENGINE_LOG
+//! when set, else RUST_LOG, else `info`: on the estate windmill pins
+//! RUST_LOG=info on every bash job (its bash executor sets it after
+//! the whitelisted env), so RUST_LOG is not the engine's to set there
+//! — GODON_ENGINE_LOG is the knob the chart passes.
 
 use std::sync::OnceLock;
 
@@ -31,6 +35,18 @@ use opentelemetry_sdk::Resource;
 /// The provider stays reachable for the whole process so the exit
 /// path can flush it (the bridge only holds an internal handle).
 static LOGGER_PROVIDER: OnceLock<SdkLoggerProvider> = OnceLock::new();
+
+/// The filter both tiers obey: `GODON_ENGINE_LOG` when set (blank
+/// counts as unset), else `RUST_LOG` when set, else `info`.
+fn filter_spec(engine_log: Option<&str>, rust_log: Option<&str>) -> String {
+    fn clean(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
+    clean(engine_log)
+        .or(clean(rust_log))
+        .unwrap_or("info")
+        .to_string()
+}
 
 /// One `log` facade, two sinks: stderr keeps the windmill job log
 /// alive, the bridge carries the same records to loki via the
@@ -101,12 +117,16 @@ pub fn init_telemetry() {
         .build();
     let provider = LOGGER_PROVIDER.get_or_init(|| provider);
 
-    let stderr =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let spec = filter_spec(
+        std::env::var("GODON_ENGINE_LOG").ok().as_deref(),
+        std::env::var("RUST_LOG").ok().as_deref(),
+    );
+    let stderr = env_logger::Builder::new().parse_filters(&spec).build();
     let logger = FanOutLogger::new(stderr, provider);
     let ceiling = logger.ceiling();
     log::set_boxed_logger(Box::new(logger)).expect("install the fan-out logger");
     log::set_max_level(ceiling);
+    log::info!("log filter: {spec}");
 }
 
 /// Flush pending records to the collector before the process exits.
@@ -267,5 +287,39 @@ mod tests {
         assert_eq!(logger.ceiling(), LevelFilter::Debug);
         let (logger, _provider) = logger_under("info", &exporter);
         assert_eq!(logger.ceiling(), LevelFilter::Info);
+    }
+
+    #[test]
+    fn the_filter_is_the_engine_s_knob_first_then_rust_log_then_info() {
+        assert_eq!(
+            filter_spec(Some("info,godon_engine=debug"), Some("info")),
+            "info,godon_engine=debug"
+        );
+        assert_eq!(filter_spec(None, Some("debug")), "debug");
+        assert_eq!(filter_spec(None, None), "info");
+        assert_eq!(filter_spec(Some("  "), Some("info")), "info");
+        assert_eq!(filter_spec(Some("  "), Some("debug")), "debug");
+        assert_eq!(filter_spec(Some("  "), None), "info");
+    }
+
+    #[test]
+    fn the_knob_s_directive_reaches_the_collector_tier() {
+        // The estate's shape: windmill pins RUST_LOG=info on the job; the knob names the engine at debug.
+        let spec = filter_spec(Some("info,godon_engine=debug"), Some("info"));
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) = logger_under(&spec, &exporter);
+        logger.log(&record(
+            Level::Debug,
+            "godon_engine::coordinator_walk",
+            format_args!("PROBE_PUSH: param=param_0 level=75"),
+        ));
+        logger.log(&record(
+            Level::Debug,
+            "tokio_postgres::query",
+            format_args!("executing statement  with parameters"),
+        ));
+        let shipped = exporter.shipped();
+        assert_eq!(shipped.len(), 1);
+        assert_eq!(shipped[0].0, "godon_engine::coordinator_walk");
     }
 }
