@@ -36,6 +36,15 @@ struct FanOutLogger {
     otel: OpenTelemetryLogBridge<SdkLoggerProvider, SdkLogger>,
 }
 
+impl FanOutLogger {
+    fn new(stderr: env_logger::Logger, provider: &SdkLoggerProvider) -> Self {
+        Self {
+            stderr,
+            otel: OpenTelemetryLogBridge::new(provider),
+        }
+    }
+}
+
 impl Log for FanOutLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         self.stderr.enabled(metadata) || self.otel.enabled(metadata)
@@ -76,11 +85,10 @@ pub fn init_telemetry() {
         .build();
     let provider = LOGGER_PROVIDER.get_or_init(|| provider);
 
-    let otel = OpenTelemetryLogBridge::new(provider);
     let stderr =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
-    log::set_boxed_logger(Box::new(FanOutLogger { stderr, otel }))
-        .expect("install the fan-out logger");
+    let logger = Box::new(FanOutLogger::new(stderr, provider));
+    log::set_boxed_logger(logger).expect("install the fan-out logger");
     log::set_max_level(log::LevelFilter::Debug);
 }
 
@@ -91,5 +99,156 @@ pub fn init_telemetry() {
 pub fn shutdown_telemetry() {
     if let Some(provider) = LOGGER_PROVIDER.get() {
         let _ = provider.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::{Level, LevelFilter};
+    use opentelemetry::logs::AnyValue;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::logs::{LogBatch, LogExporter};
+    use std::fmt;
+    use std::sync::{Arc, Mutex};
+
+    /// The chart's `rustLog`: everything at info, the engine's own
+    /// crates at debug.
+    const CHART_FILTER: &str = "info,godon_engine=debug";
+
+    /// What reached the collector: (target, body) per record.
+    type Shipped = Vec<(String, String)>;
+
+    /// A collector that keeps every record handed to it, read by the
+    /// test after the logger call returned (the simple processor
+    /// exports synchronously).
+    #[derive(Clone, Debug, Default)]
+    struct CapturingExporter {
+        shipped: Arc<Mutex<Shipped>>,
+    }
+
+    impl CapturingExporter {
+        fn shipped(&self) -> Shipped {
+            self.shipped.lock().expect("the capture's lock").clone()
+        }
+    }
+
+    impl LogExporter for CapturingExporter {
+        async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+            let mut shipped = self.shipped.lock().expect("the capture's lock");
+            for (record, _scope) in batch.iter() {
+                let target = record.target().map(|t| t.to_string()).unwrap_or_default();
+                let body = match record.body() {
+                    Some(AnyValue::String(s)) => s.as_str().to_string(),
+                    other => format!("{other:?}"),
+                };
+                shipped.push((target, body));
+            }
+            Ok(())
+        }
+    }
+
+    /// The logger with its stderr tier built from a filter STRING (the
+    /// env is the process's and tests share it) writing to the sink, and
+    /// its collector tier over the capturing exporter. The provider
+    /// stays alive with the logger.
+    fn logger_under(
+        rust_log: &str,
+        exporter: &CapturingExporter,
+    ) -> (FanOutLogger, SdkLoggerProvider) {
+        let stderr = env_logger::Builder::new()
+            .parse_filters(rust_log)
+            .target(env_logger::Target::Pipe(Box::new(std::io::sink())))
+            .build();
+        let provider = SdkLoggerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        (FanOutLogger::new(stderr, &provider), provider)
+    }
+
+    /// A record as the `log` macros would make it: level, target, body.
+    /// The body is a literal at the call site, so nothing borrowed
+    /// outlives the call.
+    fn record<'a>(level: Level, target: &'a str, body: fmt::Arguments<'a>) -> Record<'a> {
+        let mut builder = Record::builder();
+        builder.level(level).target(target).args(body).build()
+    }
+
+    fn metadata<'a>(level: Level, target: &'a str) -> Metadata<'a> {
+        let mut builder = Metadata::builder();
+        builder.level(level).target(target).build()
+    }
+
+    #[test]
+    fn a_debug_record_from_a_crate_the_filter_does_not_name_is_not_shipped() {
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) = logger_under(CHART_FILTER, &exporter);
+        assert!(!logger.enabled(&metadata(Level::Debug, "tokio_postgres::query")));
+        logger.log(&record(
+            Level::Debug,
+            "tokio_postgres::query",
+            format_args!("executing query: SELECT COUNT(*) AS n FROM trials"),
+        ));
+        assert!(
+            exporter.shipped().is_empty(),
+            "shipped: {:?}",
+            exporter.shipped()
+        );
+    }
+
+    #[test]
+    fn an_info_record_is_shipped() {
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) = logger_under(CHART_FILTER, &exporter);
+        assert!(logger.enabled(&metadata(Level::Info, "godon_engine::worker_loop")));
+        logger.log(&record(
+            Level::Info,
+            "godon_engine::worker_loop",
+            format_args!("trial 7 state=hold"),
+        ));
+        assert_eq!(
+            exporter.shipped(),
+            vec![(
+                "godon_engine::worker_loop".to_string(),
+                "trial 7 state=hold".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_crate_the_filter_names_at_debug_still_ships_its_debug_lines() {
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) = logger_under(CHART_FILTER, &exporter);
+        assert!(logger.enabled(&metadata(Level::Debug, "godon_engine::coordinator_walk")));
+        logger.log(&record(
+            Level::Debug,
+            "godon_engine::coordinator_walk",
+            format_args!("PROBE override param unknown to this strain: x — clearing"),
+        ));
+        let shipped = exporter.shipped();
+        assert_eq!(shipped.len(), 1);
+        assert_eq!(shipped[0].0, "godon_engine::coordinator_walk");
+    }
+
+    #[test]
+    fn a_diagnostic_filter_turns_the_statements_on() {
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) =
+            logger_under("info,godon_engine=debug,tokio_postgres=debug", &exporter);
+        logger.log(&record(
+            Level::Debug,
+            "tokio_postgres::query",
+            format_args!("executing query: SELECT 1"),
+        ));
+        assert_eq!(exporter.shipped().len(), 1);
+    }
+
+    #[test]
+    fn the_ceiling_is_the_filter_s_not_always_debug() {
+        let exporter = CapturingExporter::default();
+        let (logger, _provider) = logger_under(CHART_FILTER, &exporter);
+        assert_eq!(logger.stderr.filter(), LevelFilter::Debug);
+        let (logger, _provider) = logger_under("info", &exporter);
+        assert_eq!(logger.stderr.filter(), LevelFilter::Info);
     }
 }
