@@ -269,6 +269,15 @@ impl<C: Connect> Coordinator for ProbeCoordinator<C> {
 /// in slices of this length and asks between slices whether it has a reason to run again.
 pub(crate) const WATCH_SLICE_SECS: f64 = 0.5;
 
+/// How a trial ended, for the stream and the loop's pacing: a measured trial (its
+/// row carries the dials as applied and the readings) or one that ended without a
+/// measurement (its row claims nothing; the loop waits a watch slice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrialEnd {
+    Measured,
+    Unmeasured,
+}
+
 /// The standing watch's sleep for an idle, wishless tender: `interval` slept through
 /// `sleeper` in slices of `slice`, cut short as soon as `wake_now` says the tender has a
 /// reason to ask again. Returns the seconds slept.
@@ -844,6 +853,10 @@ pub struct Worker<K: Coordinator> {
     pub state_pub: Option<StatePublisher>,
     /// the last windmill state publish: (the count it carried, when) — the cadence
     pub state_published: Option<(i64, Instant)>,
+    /// the protocol phase of the decision the current trial runs — the stream row's
+    /// lease_phase, kept before the body's early returns so a trial that ends before
+    /// its row is built still carries it
+    pub trial_phase: Option<String>,
     pub metrics: SystemtenderMetricsClient,
 
     pub target: Value,
@@ -1048,6 +1061,7 @@ impl<K: Coordinator> Worker<K> {
             strategies_run: BTreeSet::new(),
             pin_receipt: None,
             last_metric_noise: BTreeMap::new(),
+            trial_phase: None,
         };
 
         if worker.rollback_enabled {
@@ -2792,7 +2806,7 @@ impl<K: Coordinator> Worker<K> {
             let trial_start = Instant::now();
 
             let body = self.run_trial_body(trial_number, trial_start);
-            match body {
+            let unmeasured = match body {
                 Err(e) => {
                     log::info!("Trial {trial_number} failed: {e}");
                     let msg: String = e.chars().take(500).collect();
@@ -2808,64 +2822,119 @@ impl<K: Coordinator> Worker<K> {
                     self.metrics.inc_trial("failed", None);
                     self.metrics.inc_effectuation("failure");
                     self.handle_guardrail_violation(None);
+                    true
                 }
-                Ok(()) => {
-                    *trial_count += 1;
-                    if (*trial_count).is_multiple_of(5) {
-                        self.heartbeat_interference();
-                        let count = self.ledger.count().map_err(|er| er.to_string())?;
-                        self.update_state_with(count, false)?;
-                        self.metrics.set_total_trials(count);
-                        // best-check rides the block too (the census:
-                        // was a store read after EVERY success feeding
-                        // only a display gauge)
-                        if let Ok(Some(best)) =
-                            self.ledger.best_trial(self.dials.objective_minimizes())
-                        {
-                            self.metrics.set_best_value(best.value.unwrap_or(0.0));
-                        }
-                        let _ = self.metrics.push();
-                    }
-                    // The standing watch paces itself: a parked tender
-                    // (wishless, coordinator idle) sleeps between
-                    // samples instead of spinning park trials (the
-                    // beat thread and the room heartbeat are untouched
-                    // — they keep their own cadences through this
-                    // sleep). godon#431 (2026-11-01): the gate was
-                    // last_walk_complete, which reads FALSE on the
-                    // estate's parked tenders (the walk notebook's
-                    // verdict and the coordinator's idle state are
-                    // different truths) — the pacing never ran, parked
-                    // tenders spun at ~4 trials/s, and the watch never
-                    // sampled. The coordinator's OWN state is the
-                    // reliable resting verdict (COORD state=idle,
-                    // measured live). A listener between senders is idle by
-                    // the same verdict and must not sleep the whole interval:
-                    // the sleep goes in slices and is cut short when the next
-                    // decision would act (`paced_watch_sleep`, 2026-11-25).
-                    if self.wish.is_none() && self.coordinator.get_state().as_str() == "idle" {
-                        let interval = self.watch_interval_secs;
-                        let slept =
-                            paced_watch_sleep(interval, WATCH_SLICE_SECS, &*self.sleeper, || {
-                                self.coordinator.idle_wake_pending()
-                            });
-                        if slept + 1e-9 < interval {
-                            log::info!(
-                                "WATCH: cut short after {slept:.1}s of {interval:.1}s — asking again"
-                            );
-                        }
-                    }
+                Ok(end) => {
+                    self.after_counted_trial(trial_count)?;
+                    end == TrialEnd::Unmeasured
                 }
+            };
+            // A trial that ended without a measurement — the effectuation failed for
+            // every target, a dial was refused at the source, the coordinator sent no
+            // params, a guardrail refused the reading — publishes the row that claims
+            // nothing and costs one watch slice before the next: a tender whose trials
+            // fail turns at the slice's cadence and is seen in the stream, never at the
+            // ledger's speed and silent (12-17: a receiver in Hold at 14 trials/s for
+            // seven minutes, not one row reaching the engine).
+            if unmeasured {
+                self.on_unmeasured_trial(trial_number);
             }
         }
         Ok(())
+    }
+
+    /// The 5-trial block and the idle pacing after a trial the loop counts.
+    fn after_counted_trial(&mut self, trial_count: &mut u64) -> Result<(), String> {
+        *trial_count += 1;
+        if (*trial_count).is_multiple_of(5) {
+            self.heartbeat_interference();
+            let count = self.ledger.count().map_err(|er| er.to_string())?;
+            self.update_state_with(count, false)?;
+            self.metrics.set_total_trials(count);
+            // best-check rides the block too (the census:
+            // was a store read after EVERY success feeding
+            // only a display gauge)
+            if let Ok(Some(best)) = self.ledger.best_trial(self.dials.objective_minimizes()) {
+                self.metrics.set_best_value(best.value.unwrap_or(0.0));
+            }
+            let _ = self.metrics.push();
+        }
+        // The standing watch paces itself: a parked tender
+        // (wishless, coordinator idle) sleeps between
+        // samples instead of spinning park trials (the
+        // beat thread and the room heartbeat are untouched
+        // — they keep their own cadences through this
+        // sleep). godon#431 (2026-11-01): the gate was
+        // last_walk_complete, which reads FALSE on the
+        // estate's parked tenders (the walk notebook's
+        // verdict and the coordinator's idle state are
+        // different truths) — the pacing never ran, parked
+        // tenders spun at ~4 trials/s, and the watch never
+        // sampled. The coordinator's OWN state is the
+        // reliable resting verdict (COORD state=idle,
+        // measured live). A listener between senders is idle by
+        // the same verdict and must not sleep the whole interval:
+        // the sleep goes in slices and is cut short when the next
+        // decision would act (`paced_watch_sleep`, 2026-11-25).
+        if self.wish.is_none() && self.coordinator.get_state().as_str() == "idle" {
+            let interval = self.watch_interval_secs;
+            let slept = paced_watch_sleep(interval, WATCH_SLICE_SECS, &*self.sleeper, || {
+                self.coordinator.idle_wake_pending()
+            });
+            if slept + 1e-9 < interval {
+                log::info!("WATCH: cut short after {slept:.1}s of {interval:.1}s — asking again");
+            }
+        }
+        Ok(())
+    }
+
+    /// A trial that ended without a measurement: its stream row claims nothing — the
+    /// tender alive at this trial, no dial applied, nothing read (the engine's fit
+    /// skips a row without a reading, and the dial's column holds its last applied
+    /// value) — and the loop waits one watch slice before the next trial. A flat
+    /// slice, not the idle door: the door answers "a sender is active" at once, the
+    /// very state a hot receiver lives in.
+    fn on_unmeasured_trial(&mut self, trial_number: i64) {
+        let _ = trial_number;
+        todo!("the unmeasured trial's row and wait — not yet implemented")
+    }
+
+    /// Publish one trial's stream row (keeping chain 1). The row's shape is the
+    /// engine's StreamRow (godon-causal src/stream_fit.rs): numeric dials and
+    /// readings only — a list-valued param is not a dial column. Nothing when the
+    /// deps said no stream.
+    fn publish_stream_row(
+        &self,
+        trial_number: i64,
+        dials: Map<String, Value>,
+        readings: Map<String, Value>,
+        lease_phase: Option<String>,
+    ) {
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        stream.publish(serde_json::json!({
+            "group_id": self.coordinator.group_id(),
+            "tender_id": self.systemtender_id,
+            "trial": trial_number,
+            "t": now.timestamp() as f64 + f64::from(now.timestamp_subsec_nanos()) / 1e9,
+            "state": self.coordinator.get_state().as_str(),
+            "dials": Value::Object(dials),
+            "readings": Value::Object(readings),
+            "lease_phase": lease_phase,
+        }));
     }
 
     /// One trial: the pulse, the seek commission, the coordinator's
     /// decision and its wish-shaped overrides, the stamps, the
     /// effectuation+measurement, the guards, the completion. Errors
     /// return to the loop's fail path (python's per-trial except).
-    fn run_trial_body(&mut self, trial_number: i64, trial_start: Instant) -> Result<(), String> {
+    fn run_trial_body(
+        &mut self,
+        trial_number: i64,
+        trial_start: Instant,
+    ) -> Result<TrialEnd, String> {
         // === Wish serving: adopt / release / refresh at every boundary
         self.check_wish_assignment();
         self.refresh_wish_status();
@@ -2946,6 +3015,13 @@ impl<K: Coordinator> Worker<K> {
             }
             // 'remeasure': keep the coordinator's probe decision
         }
+
+        // the phase the stream row carries, kept before the body's early returns — a
+        // trial that ends before its row is built still names it
+        self.trial_phase = decision
+            .lease_phase
+            .clone()
+            .or_else(|| decision.impulse_phase.map(|p| p.to_string()));
 
         let detection_mode = decision.mode;
         self.strategies_run.insert(detection_mode.to_string());
@@ -3059,7 +3135,7 @@ impl<K: Coordinator> Worker<K> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                return Ok(()); // python's `continue`
+                return Ok(TrialEnd::Unmeasured); // python's `continue`
             }
         };
 
@@ -3161,7 +3237,7 @@ impl<K: Coordinator> Worker<K> {
             self.handle_guardrail_violation(Some(&params));
             self.metrics.inc_trial("failed", None);
             self.metrics.inc_effectuation("failure");
-            return Ok(());
+            return Ok(TrialEnd::Unmeasured);
         }
 
         // the success half
@@ -3349,35 +3425,29 @@ impl<K: Coordinator> Worker<K> {
             // Parked and idle trials publish too: their readings are the resting stream.
             // The row's shape is the engine's StreamRow (godon-causal src/stream_fit.rs):
             // numeric dials and readings only — a list-valued param is not a dial column.
-            if let Some(stream) = &self.stream {
-                let numeric: fn(&Value) -> bool = |v| v.as_f64().is_some();
-                let dials: Map<String, Value> = decision
-                    .params
-                    .as_ref()
-                    .map(|p| {
-                        p.iter()
-                            .filter(|(_, v)| numeric(v))
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let readings: Map<String, Value> = obj_readings
-                    .iter()
-                    .filter(|(_, v)| numeric(v))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let now = chrono::Utc::now();
-                stream.publish(serde_json::json!({
-                    "group_id": self.coordinator.group_id(),
-                    "tender_id": self.systemtender_id,
-                    "trial": trial_number,
-                    "t": now.timestamp() as f64 + f64::from(now.timestamp_subsec_nanos()) / 1e9,
-                    "state": self.coordinator.get_state().as_str(),
-                    "dials": Value::Object(dials),
-                    "readings": Value::Object(readings),
-                    "lease_phase": obs_phase,
-                }));
-            }
+            // The stream (keeping chain 1): every trial — parked, idle, holding, pushing —
+            // publishes its row to the engine's in-memory buffer, off this path: the trial's
+            // time, the dials as applied (the decision's params), the readings, the state.
+            // Parked and idle trials publish too: their readings are the resting stream.
+            // The row's shape is the engine's StreamRow (godon-causal src/stream_fit.rs):
+            // numeric dials and readings only — a list-valued param is not a dial column.
+            let numeric: fn(&Value) -> bool = |v| v.as_f64().is_some();
+            let dials: Map<String, Value> = decision
+                .params
+                .as_ref()
+                .map(|p| {
+                    p.iter()
+                        .filter(|(_, v)| numeric(v))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let readings: Map<String, Value> = obj_readings
+                .iter()
+                .filter(|(_, v)| numeric(v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.publish_stream_row(trial_number, dials, readings, obs_phase);
         }
 
         // Guard (rung 7): no strategy stamp, no completion. (The rust
@@ -3409,7 +3479,7 @@ impl<K: Coordinator> Worker<K> {
         // it fed only the display gauge; the run epilogue still logs
         // the final best)
         self.handle_successful_trial(&params);
-        Ok(())
+        Ok(TrialEnd::Measured)
     }
 }
 
@@ -3895,6 +3965,8 @@ mod tests {
         overrides: Arc<Mutex<Vec<(String, Vec<f64>)>>>,
         observations: Arc<Mutex<Vec<(i64, Value, Option<String>)>>>,
         durations: Arc<Mutex<Vec<f64>>>,
+        /// the coordinator's state the worker reads — Idle unless a test sets it
+        state: Arc<Mutex<CoordState>>,
     }
 
     impl FakeCoord {
@@ -3905,7 +3977,11 @@ mod tests {
                 overrides: Arc::new(Mutex::new(Vec::new())),
                 observations: Arc::new(Mutex::new(Vec::new())),
                 durations: Arc::new(Mutex::new(Vec::new())),
+                state: Arc::new(Mutex::new(CoordState::Idle)),
             }
+        }
+        fn set_state(&self, state: CoordState) {
+            *self.state.lock().unwrap() = state;
         }
     }
 
@@ -3918,7 +3994,7 @@ mod tests {
                 .ok_or_else(|| CoordError::Db(DbError::new("no more decisions")))
         }
         fn get_state(&self) -> CoordState {
-            CoordState::Idle
+            self.state.lock().unwrap().clone()
         }
         fn get_char_status(&self) -> Value {
             json!({})
@@ -4048,6 +4124,46 @@ mod tests {
         }
     }
 
+    /// A transport that records every call and answers ok — the stream publisher's
+    /// end in the tests that read the rows.
+    #[derive(Clone)]
+    struct StreamRecorder {
+        calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+    }
+
+    impl HttpTransport for StreamRecorder {
+        fn call(
+            &self,
+            method: &str,
+            url: &str,
+            payload: Option<&Value>,
+            _timeout: Duration,
+        ) -> Result<Value, HttpError> {
+            self.calls.lock().unwrap().push((
+                method.to_string(),
+                url.to_string(),
+                payload.cloned().unwrap_or(Value::Null),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    /// The coordinator's decision with no params — the worker fails the trial before
+    /// any effectuation.
+    fn hold_without_params() -> Decision {
+        Decision {
+            mode: "hold",
+            params: None,
+            impulse_phase: None,
+            probe_param: None,
+            probe_param_idx: None,
+            probe_level: None,
+            lease_phase: None,
+            detection_trial: false,
+            ambience_probe: false,
+        }
+    }
+
     /// The own/shared connectors in unit tests: fail fast, NON-retryable
     /// (beats, stamps, registration and standing-params all warn and
     /// continue — the loop's own semantics).
@@ -4100,21 +4216,72 @@ mod tests {
         wmill: FakeWmill,
         http_pages: BTreeMap<String, Value>,
     ) -> Worker<FakeCoord> {
+        make_worker_with(
+            config,
+            ledger,
+            coord,
+            wmill,
+            Arc::new(FakeHttp {
+                pages: Arc::new(http_pages),
+            }),
+            Arc::new(|_s: f64| {}),
+            false,
+        )
+    }
+
+    /// [`make_worker`] with the transport, the sleeper and the stream flag in the
+    /// test's hands — the stream's checks post through a recording transport and read
+    /// the sleeper's calls.
+    fn make_worker_with(
+        config: Value,
+        ledger: Arc<FakeLedger>,
+        coord: FakeCoord,
+        wmill: FakeWmill,
+        http: Arc<dyn HttpTransport>,
+        sleeper: Arc<dyn Fn(f64) + Send + Sync>,
+        stream: bool,
+    ) -> Worker<FakeCoord> {
         std::env::remove_var("PUSH_METRICS_ENABLED");
         let deps = WorkerDeps {
             own_db: Arc::new(DownConnect),
             shared_db: Arc::new(DownConnect),
             wmill: Arc::new(wmill),
-            http: Arc::new(FakeHttp {
-                pages: Arc::new(http_pages),
-            }),
+            http,
             push_transport: Arc::new(NoopPush),
             remote_db: Arc::new(|_url: &str| Err(DbError::new("no remote db in unit tests"))),
             shared_pool: None,
-            sleeper: Arc::new(|_s: f64| {}),
-            stream: false,
+            sleeper,
+            stream,
         };
         Worker::with_coordinator(config, deps, ledger, coord).unwrap()
+    }
+
+    /// The first stream row the recording transport received — the publisher thread
+    /// posts off the trial's path, so the read waits for it (bounded).
+    fn wait_for_stream_row(calls: &Arc<Mutex<Vec<(String, String, Value)>>>) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some((_, _, row)) = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, url, _)| method == "POST" && url.ends_with("/stream"))
+            {
+                return row.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no stream row arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A recording sleeper: the durations the loop asked for.
+    fn recording_sleeper() -> (Arc<dyn Fn(f64) + Send + Sync>, Arc<Mutex<Vec<f64>>>) {
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let sink = sleeps.clone();
+        (Arc::new(move |s: f64| sink.lock().unwrap().push(s)), sleeps)
     }
 
     struct NoopPush;
@@ -4201,6 +4368,155 @@ mod tests {
         assert_eq!(ov.len(), 1, "drift must plant exactly one override: {ov:?}");
         assert_eq!(ov[0].0, "param_0");
         assert_eq!(ov[0].1, vec![25.0, 50.0, 75.0]);
+    }
+
+    /// The effectuation's answer when every target refused — the all-targets failure
+    /// that fails the trial before any reading.
+    fn all_targets_failed() -> Result<Value, String> {
+        Ok(json!({
+            "status": "failed",
+            "successful_changes": 0,
+            "failed_changes": 1,
+            "results": [{"success": false, "target_id": "t1", "error": "connection refused"}]
+        }))
+    }
+
+    fn stream_rows(calls: &Arc<Mutex<Vec<(String, String, Value)>>>) -> Vec<Value> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, u, _)| m == "POST" && u.ends_with("/stream"))
+            .map(|(_, _, row)| row.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_trial_that_ended_without_a_measurement_publishes_a_row_that_claims_nothing() {
+        // 12-17: a receiver in Hold whose effectuation failed for every target
+        // returned before the stream publish — 14 trials/s for seven minutes, not
+        // one row — and the engine never heard of it. Every trial that got a decision
+        // now publishes its row: nothing applied, nothing read, the tender alive at
+        // that trial; and each such trial costs one watch slice, not the ledger's
+        // ~70 ms.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::new(FakeLedger::new().stop_after(2));
+        let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![true; 4]);
+        coord.set_state(CoordState::Hold);
+        let wmill = FakeWmill::new(vec![all_targets_failed(), all_targets_failed()]);
+        let (sleeper, sleeps) = recording_sleeper();
+        let mut w = make_worker_with(
+            base_config(json!({})),
+            ledger.clone(),
+            coord,
+            wmill,
+            Arc::new(StreamRecorder {
+                calls: calls.clone(),
+            }),
+            sleeper,
+            true,
+        );
+        w.run().unwrap();
+        {
+            let g = ledger.0.lock().unwrap();
+            assert_eq!(g.fails.len(), 2, "both trials FAILED in the ledger");
+            assert!(g.completes.is_empty(), "nothing completed");
+        }
+        let first = wait_for_stream_row(&calls);
+        assert_eq!(first["trial"], 1);
+        assert_eq!(first["tender_id"], "test-uuid-123");
+        assert_eq!(first["state"], "hold");
+        assert_eq!(first["dials"], json!({}), "nothing was applied: {first}");
+        assert_eq!(first["readings"], json!({}), "nothing was read: {first}");
+        assert!(first["t"].as_f64().is_some());
+        assert!(first["lease_phase"].is_null());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stream_rows(&calls).len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second row never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let second = stream_rows(&calls)[1].clone();
+        assert_eq!(second["trial"], 2);
+        assert_eq!(second["dials"], json!({}));
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![WATCH_SLICE_SECS, WATCH_SLICE_SECS],
+            "one watch slice per unmeasured trial"
+        );
+    }
+
+    #[test]
+    fn a_measured_trial_publishes_its_row_as_applied_and_read_and_the_loop_does_not_wait() {
+        // the other side of the rule: a trial that measured publishes what was applied
+        // and read, as before, and costs no slice
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::new(FakeLedger::new().stop_after(1));
+        let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
+        coord.set_state(CoordState::Hold);
+        let wmill = FakeWmill::new(vec![
+            Ok(json!({"status": "completed", "successful_changes": 1})),
+            Ok(json!({"status": "completed", "metrics": {"throughput": 0.80}})),
+        ]);
+        let (sleeper, sleeps) = recording_sleeper();
+        let mut w = make_worker_with(
+            base_config(json!({})),
+            ledger.clone(),
+            coord,
+            wmill,
+            Arc::new(StreamRecorder {
+                calls: calls.clone(),
+            }),
+            sleeper,
+            true,
+        );
+        w.run().unwrap();
+        assert_eq!(ledger.0.lock().unwrap().completes.len(), 1);
+        let row = wait_for_stream_row(&calls);
+        assert_eq!(row["dials"], json!({"param_0": 50.0}), "{row}");
+        assert_eq!(row["readings"], json!({"throughput": 0.80}), "{row}");
+        assert_eq!(row["state"], "hold");
+        assert!(
+            sleeps.lock().unwrap().is_empty(),
+            "a measured trial never waits: {:?}",
+            sleeps.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_trial_the_coordinator_left_without_params_publishes_its_row_and_waits_too() {
+        // the early return that is not an error: no params, the trial FAILed in the
+        // ledger, the loop counts it — the row goes out and the slice is paid all the
+        // same
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::new(FakeLedger::new().stop_after(1));
+        let coord = FakeCoord::new(vec![hold_without_params()], vec![true; 4]);
+        coord.set_state(CoordState::Hold);
+        let wmill = FakeWmill::new(vec![]);
+        let (sleeper, sleeps) = recording_sleeper();
+        let mut w = make_worker_with(
+            base_config(json!({})),
+            ledger.clone(),
+            coord,
+            wmill,
+            Arc::new(StreamRecorder {
+                calls: calls.clone(),
+            }),
+            sleeper,
+            true,
+        );
+        w.run().unwrap();
+        let g = ledger.0.lock().unwrap();
+        assert_eq!(g.fails.len(), 1);
+        drop(g);
+        let row = wait_for_stream_row(&calls);
+        assert_eq!(row["trial"], 1);
+        assert_eq!(row["dials"], json!({}));
+        assert_eq!(row["readings"], json!({}));
+        assert_eq!(row["state"], "hold");
+        assert_eq!(*sleeps.lock().unwrap(), vec![WATCH_SLICE_SECS]);
     }
 
     #[test]
