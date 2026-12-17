@@ -2894,8 +2894,9 @@ impl<K: Coordinator> Worker<K> {
     /// slice, not the idle door: the door answers "a sender is active" at once, the
     /// very state a hot receiver lives in.
     fn on_unmeasured_trial(&mut self, trial_number: i64) {
-        let _ = trial_number;
-        todo!("the unmeasured trial's row and wait — not yet implemented")
+        let phase = self.trial_phase.take();
+        self.publish_stream_row(trial_number, Map::new(), Map::new(), phase);
+        (self.sleeper)(WATCH_SLICE_SECS);
     }
 
     /// Publish one trial's stream row (keeping chain 1). The row's shape is the
