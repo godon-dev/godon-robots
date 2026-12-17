@@ -4276,11 +4276,29 @@ mod tests {
         }
     }
 
-    /// A recording sleeper: the durations the loop asked for.
+    /// A recording sleeper: the durations the loop asked for. The beat thread shares
+    /// the sleeper at its own 10 s cadence (a no-op sleeper makes it spin) — the
+    /// checks count the loop's slices, never every entry; a poisoned lock is not a
+    /// second panic.
     fn recording_sleeper() -> (Arc<dyn Fn(f64) + Send + Sync>, Arc<Mutex<Vec<f64>>>) {
         let sleeps = Arc::new(Mutex::new(Vec::new()));
         let sink = sleeps.clone();
-        (Arc::new(move |s: f64| sink.lock().unwrap().push(s)), sleeps)
+        (
+            Arc::new(move |s: f64| {
+                let _ = sink.lock().map(|mut v| v.push(s));
+            }),
+            sleeps,
+        )
+    }
+
+    /// How many times the loop paid the watch slice.
+    fn slices_paid(sleeps: &Arc<Mutex<Vec<f64>>>) -> usize {
+        sleeps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| **s == WATCH_SLICE_SECS)
+            .count()
     }
 
     struct NoopPush;
@@ -4441,8 +4459,8 @@ mod tests {
         assert_eq!(second["trial"], 2);
         assert_eq!(second["dials"], json!({}));
         assert_eq!(
-            *sleeps.lock().unwrap(),
-            vec![WATCH_SLICE_SECS, WATCH_SLICE_SECS],
+            slices_paid(&sleeps),
+            2,
             "one watch slice per unmeasured trial"
         );
     }
@@ -4477,10 +4495,10 @@ mod tests {
         assert_eq!(row["dials"], json!({"param_0": 50.0}), "{row}");
         assert_eq!(row["readings"], json!({"throughput": 0.80}), "{row}");
         assert_eq!(row["state"], "hold");
-        assert!(
-            sleeps.lock().unwrap().is_empty(),
-            "a measured trial never waits: {:?}",
-            sleeps.lock().unwrap()
+        assert_eq!(
+            slices_paid(&sleeps),
+            0,
+            "a measured trial never waits a slice"
         );
     }
 
@@ -4515,7 +4533,11 @@ mod tests {
         assert_eq!(row["dials"], json!({}));
         assert_eq!(row["readings"], json!({}));
         assert_eq!(row["state"], "hold");
-        assert_eq!(*sleeps.lock().unwrap(), vec![WATCH_SLICE_SECS]);
+        assert_eq!(
+            slices_paid(&sleeps),
+            1,
+            "the missing-params trial pays the slice too"
+        );
     }
 
     #[test]
