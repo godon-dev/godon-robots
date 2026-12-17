@@ -613,9 +613,10 @@ impl WorkerDeps {
 /// The stream (keeping chain 1): every trial's row — time, the dials as applied, the
 /// readings, the state — posted to the engine's in-memory buffer, OFF the trial's path.
 /// A bounded channel to one thread that posts with a short timeout; a full channel or a
-/// failed post drops the row (a gap, logged at debug, never retried) — the fit tolerates
-/// gaps, the trial never waits. Nothing is logged per sample; the engine logs results
-/// and events, the capture snapshots the buffer.
+/// failed post drops the row (a gap, logged at info — the jobs pin `RUST_LOG=info`, and a
+/// room must be able to see a drop — never retried) — the fit tolerates gaps, the trial
+/// never waits. Nothing is logged per sample; the engine logs results and events, the
+/// capture snapshots the buffer.
 pub struct StreamPublisher {
     tx: std::sync::mpsc::SyncSender<Value>,
 }
@@ -632,7 +633,7 @@ impl StreamPublisher {
                 for row in rx {
                     if let Err(e) = http.call("POST", &url, Some(&row), Duration::from_millis(200))
                     {
-                        log::debug!("stream post failed ({e:?}) — row dropped");
+                        log::info!("stream post failed ({e:?}) — row dropped");
                     }
                 }
             }) {
@@ -647,7 +648,7 @@ impl StreamPublisher {
     /// Never blocks: a full channel drops the row.
     pub fn publish(&self, row: Value) {
         if let Err(e) = self.tx.try_send(row) {
-            log::debug!("stream row dropped: {e}");
+            log::info!("stream row dropped: {e}");
         }
     }
 }
