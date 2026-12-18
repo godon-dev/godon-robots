@@ -4015,6 +4015,9 @@ mod tests {
                 .unwrap()
                 .push((param.to_string(), levels.to_vec()));
         }
+        fn idle_wake_pending(&self) -> bool {
+            *self.aimed_seen.lock().unwrap()
+        }
         fn record_receiver_observation(
             &self,
             n: i64,
