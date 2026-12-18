@@ -15,15 +15,15 @@
 //!
 //! The aimed round: while a residual alarm on a dial stands, the notebook
 //! page carries `aimed` — the alarm's three re-measure levels — and the
-//! policy holds the last one it read for the coordinator to arm through
+//! policy holds the captures per dial for the coordinator to arm through
 //! the override seam (the same door a wish's remeasure uses). LIMIT: the
 //! capture rides the reads the walk already makes — no extra page read —
 //! so a tender of several dials sees the aimed page when the rota reaches
 //! that dial (within N blocks); on the bench (one dial per tender) at the
-//! next boundary.
+//! next boundary; and a plain page clears only its own dial's capture.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -206,10 +206,13 @@ pub struct WalkPolicy {
     bounds: Bounds,
     transport: std::sync::Arc<dyn HttpTransport>,
     rr: usize,
-    /// The last aimed page this walker read, if any — a page without
-    /// `aimed` clears it (the alarm ended: nothing stale is ever armed).
-    /// `view` takes `&self`, so the capture lives in a RefCell.
-    aimed_cell: RefCell<Option<Aimed>>,
+    /// The aimed captures this walker holds, per dial — a page with
+    /// `aimed` lands on its dial's entry, a page without clears ONLY
+    /// its own dial's entry (the rota and the status trail read
+    /// several pages in a row; the last read must not erase another
+    /// dial's standing alarm). `view` takes `&self`, so the capture
+    /// lives in a RefCell.
+    aimed_cell: RefCell<BTreeMap<String, Aimed>>,
 }
 
 impl WalkPolicy {
@@ -229,7 +232,7 @@ impl WalkPolicy {
             bounds: param_bounds.clone(),
             transport,
             rr: 0,
-            aimed_cell: RefCell::new(None),
+            aimed_cell: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -252,9 +255,17 @@ impl WalkPolicy {
         {
             Ok(v) => {
                 // The aimed capture rides the rota's own reads — no extra
-                // page read: a page with the alarm's aimed block lands in
-                // the cell, a page without clears it.
-                *self.aimed_cell.borrow_mut() = aimed_of(&v);
+                // page read. The cell is a per-dial map: a page with the
+                // alarm's aimed block lands on its dial's entry, a page
+                // without clears ONLY its own dial's entry.
+                match aimed_of(&v) {
+                    Some(a) => {
+                        self.aimed_cell.borrow_mut().insert(aimed_key(&v, param), a);
+                    }
+                    None => {
+                        self.aimed_cell.borrow_mut().remove(&aimed_key(&v, param));
+                    }
+                }
                 Ok(v)
             }
             Err(HttpError::Status(code)) => {
@@ -265,16 +276,19 @@ impl WalkPolicy {
         }
     }
 
-    /// Whether an aimed page is in the cell — the alarm stands as of
-    /// the last page read.
+    /// Whether any aimed capture stands (any dial's alarm stands as of
+    /// its last page read).
     pub fn aimed_seen(&self) -> bool {
-        self.aimed_cell.borrow().is_some()
+        !self.aimed_cell.borrow().is_empty()
     }
 
-    /// Hand the aimed page out once — the capture is consumed; the
-    /// next page read re-captures while the alarm still stands.
+    /// Hand ONE aimed capture out — the FIRST dial in name order
+    /// (deterministic). The capture is consumed; the next page read
+    /// re-captures while the alarm still stands.
     pub fn take_aimed(&self) -> Option<Aimed> {
-        self.aimed_cell.borrow_mut().take()
+        let mut cell = self.aimed_cell.borrow_mut();
+        let first = cell.keys().next()?.clone();
+        cell.remove(&first)
     }
 
     /// The first captured episode in name order — a peek, nothing
@@ -282,7 +296,7 @@ impl WalkPolicy {
     /// served episode's page keeps its `aimed` for the whole hold
     /// window).
     pub fn aimed_episode(&self) -> Option<f64> {
-        todo!("the aimed episode peek: not yet implemented")
+        self.aimed_cell.borrow().values().next().map(|a| a.episode)
     }
 
     // ── the policy ───────────────────────────────────────────────────
@@ -469,6 +483,16 @@ impl WalkPolicy {
         }
         out
     }
+}
+
+/// The capture map's key for a page: the page's own `param` field when
+/// it is a string, else the param the caller asked for — one entry per
+/// dial, so a plain page never clears another dial's capture.
+fn aimed_key(view: &Value, requested: &str) -> String {
+    view.get("param")
+        .and_then(|v| v.as_str())
+        .unwrap_or(requested)
+        .to_string()
 }
 
 fn curves_of(view: &Value) -> &[Value] {
