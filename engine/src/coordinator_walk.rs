@@ -1568,12 +1568,24 @@ impl<C: Connect> ProbeCoordinator<C> {
         let (peers, walk_pending) = if sender_active {
             (0, false)
         } else {
+            // A captured aimed page is a standing alarm: an idle tender
+            // must not sleep through it — its next decision arms the
+            // round. This read is free: no page read, no DB consult.
+            if self.char_walk_aimed_seen() {
+                return true;
+            }
             (
                 self.count_active_systemtenders(),
                 self.walk_pending().unwrap_or(true),
             )
         };
         idle_wake_decision(sender_active, peers, walk_pending)
+    }
+
+    /// Whether the walk holds a captured aimed page (no walk — no page).
+    fn char_walk_aimed_seen(&self) -> bool {
+        let walk = self.char_walk.borrow();
+        walk.as_ref().is_some_and(|w| w.aimed_seen())
     }
 
     // ── PROBE_PUSH (sender) ──────────────────────────────────────────
@@ -2806,10 +2818,12 @@ mod walk_tests {
         let coord = make_coord(&one_param_notebook(), stub);
         coord.init_characterization().unwrap();
         assert!(coord.arm_aimed());
-        // serve the round: the three levels drain, the override clears
+        // serve the round: the three levels drain, then the exhausted
+        // call clears the override (the existing guard)
         for _ in 0..3 {
             coord.override_next_probe().unwrap();
         }
+        assert!(coord.override_next_probe().is_none());
         assert!(coord.probe_override.borrow().is_none());
         // the same `at` captured again — refusal (3), no second arm
         // (the walk is done: the ask's page read only re-captures)
