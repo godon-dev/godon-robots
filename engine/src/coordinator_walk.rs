@@ -1579,8 +1579,11 @@ impl<C: Connect> ProbeCoordinator<C> {
         } else {
             // A captured aimed page is a standing alarm: an idle tender
             // must not sleep through it — its next decision arms the
-            // round. This read is free: no page read, no DB consult.
-            if self.char_walk_aimed_seen() {
+            // round. Asked only for an UNSERVED episode: a served
+            // episode's page keeps its `aimed` for the whole hold
+            // window and would wake the tender every slice for nothing.
+            // This read is free: no page read, no DB consult.
+            if self.char_walk_aimed_unserved() {
                 return true;
             }
             (
@@ -1591,10 +1594,16 @@ impl<C: Connect> ProbeCoordinator<C> {
         idle_wake_decision(sender_active, peers, walk_pending)
     }
 
-    /// Whether the walk holds a captured aimed page (no walk — no page).
-    fn char_walk_aimed_seen(&self) -> bool {
+    /// Whether the walk holds a captured aimed episode the coordinator
+    /// has NOT served yet (no walk — no page; a served episode's page
+    /// keeps its `aimed` for the whole hold window — the wake must not
+    /// spin through it).
+    fn char_walk_aimed_unserved(&self) -> bool {
         let walk = self.char_walk.borrow();
-        walk.as_ref().is_some_and(|w| w.aimed_seen())
+        let served = *self.last_aimed_episode.borrow();
+        walk.as_ref()
+            .and_then(|w| w.aimed_episode())
+            .is_some_and(|episode| served != Some(episode))
     }
 
     // ── PROBE_PUSH (sender) ──────────────────────────────────────────
