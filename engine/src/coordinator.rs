@@ -117,6 +117,11 @@ pub struct ProbeCoordinator<C: Connect = DsnConnect> {
     pub(crate) neutral_params: RefCell<Option<serde_json::Map<String, Value>>>,
     pub(crate) hold_params_from_config: RefCell<bool>,
     pub(crate) probe_override: RefCell<Option<ProbeOverride>>,
+    /// The aimed round's episode memo — the `alarm.at` last armed through
+    /// `arm_aimed`. One round per episode: the alarm stays aimed for the
+    /// hold window and would otherwise re-arm the moment its levels are
+    /// exhausted. The one new cell — the override IS the state.
+    pub(crate) last_aimed_episode: RefCell<Option<f64>>,
     pub(crate) last_observed_phase: RefCell<Option<String>>,
 }
 
@@ -227,6 +232,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             neutral_params: RefCell::new(None),
             hold_params_from_config: RefCell::new(false),
             probe_override: RefCell::new(None),
+            last_aimed_episode: RefCell::new(None),
             last_observed_phase: RefCell::new(None),
         }
     }

@@ -12,7 +12,17 @@
 //! Deterministic tie-breaks for equal prices: wider bracket, then closer to
 //! the range center, then higher level. All-equal prices degrade to a
 //! geometric sweep — the safe fallback.
+//!
+//! The aimed round: while a residual alarm on a dial stands, the notebook
+//! page carries `aimed` — the alarm's three re-measure levels — and the
+//! policy holds the last one it read for the coordinator to arm through
+//! the override seam (the same door a wish's remeasure uses). LIMIT: the
+//! capture rides the reads the walk already makes — no extra page read —
+//! so a tender of several dials sees the aimed page when the rota reaches
+//! that dial (within N blocks); on the bench (one dial per tender) at the
+//! next boundary.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -133,6 +143,60 @@ impl HttpTransport for ReqwestTransport {
     }
 }
 
+/// The alarm's aimed round, parsed off the notebook page's `aimed`
+/// field: which dial, the three re-measure levels, which episode
+/// (`alarm.at` — the episode's first crossing, unique per episode),
+/// who heard it move (the listener) and why (the alarm line).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aimed {
+    pub dial: String,
+    pub levels: Vec<f64>,
+    pub episode: f64,
+    pub listener: String,
+    pub reason: String,
+}
+
+/// The aimed page's one contract: `dial` a string, `levels` a NON-EMPTY
+/// array of finite numbers, `alarm.at` a finite number — everything else
+/// is None. `levels: []` is the alarm standing with no amplitude known:
+/// not aimable, the walk goes on.
+pub fn aimed_of(view: &Value) -> Option<Aimed> {
+    let aimed = view.get("aimed")?;
+    let dial = aimed.get("dial")?.as_str()?.to_string();
+    let levels_json = aimed.get("levels")?.as_array()?;
+    if levels_json.is_empty() {
+        return None;
+    }
+    let mut levels = Vec::with_capacity(levels_json.len());
+    for level in levels_json {
+        let level = level.as_f64()?;
+        if !level.is_finite() {
+            return None;
+        }
+        levels.push(level);
+    }
+    let alarm = aimed.get("alarm")?;
+    let at = alarm.get("at")?.as_f64()?;
+    if !at.is_finite() {
+        return None;
+    }
+    Some(Aimed {
+        dial,
+        levels,
+        episode: at,
+        listener: alarm
+            .get("listener")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        reason: aimed
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
 /// Stateless walk policy over causal's notebook page.
 pub struct WalkPolicy {
     url: String,
@@ -142,6 +206,10 @@ pub struct WalkPolicy {
     bounds: Bounds,
     transport: std::sync::Arc<dyn HttpTransport>,
     rr: usize,
+    /// The last aimed page this walker read, if any — a page without
+    /// `aimed` clears it (the alarm ended: nothing stale is ever armed).
+    /// `view` takes `&self`, so the capture lives in a RefCell.
+    aimed_cell: RefCell<Option<Aimed>>,
 }
 
 impl WalkPolicy {
@@ -161,6 +229,7 @@ impl WalkPolicy {
             bounds: param_bounds.clone(),
             transport,
             rr: 0,
+            aimed_cell: RefCell::new(None),
         }
     }
 
@@ -188,6 +257,18 @@ impl WalkPolicy {
             }
             Err(HttpError::Dark(e)) => Err(WalkError::Unavailable(format!("view io: {e}"))),
         }
+    }
+
+    /// Whether an aimed page is in the cell — the alarm stands as of
+    /// the last page read.
+    pub fn aimed_seen(&self) -> bool {
+        self.aimed_cell.borrow().is_some()
+    }
+
+    /// Hand the aimed page out once — the capture is consumed; the
+    /// next page read re-captures while the alarm still stands.
+    pub fn take_aimed(&self) -> Option<Aimed> {
+        self.aimed_cell.borrow_mut().take()
     }
 
     // ── the policy ───────────────────────────────────────────────────
@@ -466,6 +547,84 @@ mod tests {
             "curves": [{"levels": levels}],
             "refinement_level": 0
         }))
+    }
+
+    /// A notebook page the alarm stands on: the walk's own work banked
+    /// plus the aimed block (the shape causal's walk-view serves).
+    fn aimed_page() -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0,
+            "aimed": {
+                "dial": "p0",
+                "levels": [46.0, 50.0, 54.0],
+                "reason": "RESIDUAL ALARM: r-1 ← p0 moved 3.0σ",
+                "alarm": {
+                    "listener": "r-1", "dial_param": "p0", "direction": "up",
+                    "at": 1234.5, "since": 1204.5, "dz": 3.0,
+                    "gain_old": 1.0, "bar": 0.1, "gain_new": 2.0,
+                    "sigma": 0.5, "center": 50.0, "excursion": 4.0
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn aimed_of_accepts_a_page_with_a_dial_levels_and_an_episode_and_refuses_everything_else() {
+        let a = aimed_of(&aimed_page()).expect("a well-formed page parses");
+        assert_eq!(a.dial, "p0");
+        assert_eq!(a.levels, vec![46.0, 50.0, 54.0]);
+        assert_eq!(
+            a.episode, 1234.5,
+            "the episode is the alarm's first crossing"
+        );
+        assert_eq!(a.listener, "r-1");
+        assert!(a.reason.contains("RESIDUAL ALARM"));
+        // `aimed: null` → None
+        let mut no_aimed = aimed_page();
+        no_aimed["aimed"] = Value::Null;
+        assert!(aimed_of(&no_aimed).is_none());
+        // `levels: []` → None (the alarm stands, no amplitude — not aimable)
+        let mut empty = aimed_page();
+        empty["aimed"]["levels"] = json!([]);
+        assert!(aimed_of(&empty).is_none());
+        // a non-numeric level → None
+        let mut nonnum = aimed_page();
+        nonnum["aimed"]["levels"] = json!([46.0, "50", 54.0]);
+        assert!(aimed_of(&nonnum).is_none());
+        // a non-finite level → None
+        let mut inf = aimed_page();
+        inf["aimed"]["levels"] = json!([46.0, 50.0, f64::INFINITY]);
+        assert!(aimed_of(&inf).is_none());
+        // no `alarm.at` → None
+        let mut no_at = aimed_page();
+        no_at["aimed"]["alarm"]["at"] = Value::Null;
+        assert!(aimed_of(&no_at).is_none());
+    }
+
+    #[test]
+    fn view_captures_the_aimed_page_and_take_aimed_hands_it_out_once() {
+        let t = StubTransport::new(vec![Ok(aimed_page())]);
+        let p = policy(t);
+        assert!(!p.aimed_seen(), "nothing read yet — nothing captured");
+        p.view("p0").unwrap();
+        assert!(p.aimed_seen(), "the aimed page landed");
+        let a = p.take_aimed().expect("handed out once");
+        assert_eq!(a.dial, "p0");
+        assert_eq!(a.episode, 1234.5);
+        assert!(p.take_aimed().is_none(), "the second take is empty");
+        assert!(!p.aimed_seen());
+    }
+
+    #[test]
+    fn a_page_without_aimed_clears_a_stale_capture() {
+        let t = StubTransport::new(vec![Ok(aimed_page()), view_with_levels(&[50.0])]);
+        let p = policy(t);
+        p.view("p0").unwrap();
+        assert!(p.aimed_seen());
+        p.view("p0").unwrap();
+        assert!(!p.aimed_seen(), "the alarm ended — nothing stale is armed");
+        assert!(p.take_aimed().is_none());
     }
 
     #[test]
