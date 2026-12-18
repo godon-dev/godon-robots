@@ -250,7 +250,13 @@ impl WalkPolicy {
             .transport
             .call("GET", &url, None, Duration::from_secs(2))
         {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                // The aimed capture rides the rota's own reads — no extra
+                // page read: a page with the alarm's aimed block lands in
+                // the cell, a page without clears it.
+                *self.aimed_cell.borrow_mut() = aimed_of(&v);
+                Ok(v)
+            }
             Err(HttpError::Status(code)) => {
                 // wrong page — loud (config break, not blip)
                 Err(WalkError::Loud(format!("view http {code}")))
