@@ -20,7 +20,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::coordinator_walk::{CharWalk, CoordHooks, CoordState, ParamBound, Probe, ProbeOverride};
+use crate::coordinator_walk::{
+    CharWalk, CoordHooks, CoordState, MurmurState, ParamBound, Probe, ProbeOverride,
+};
 use crate::ledger::{retry_ladder, Connect, DbError, DsnConnect};
 use crate::walk_policy::HttpTransport;
 
@@ -122,6 +124,9 @@ pub struct ProbeCoordinator<C: Connect = DsnConnect> {
     /// hold window and would otherwise re-arm the moment its levels are
     /// exhausted. The one new cell — the override IS the state.
     pub(crate) last_aimed_episode: RefCell<Option<f64>>,
+    /// The murmur's one cell — the latched period and the once-per-
+    /// change log memory (see [`crate::coordinator_walk::MurmurState`]).
+    pub(crate) murmur_state: RefCell<MurmurState>,
     pub(crate) last_observed_phase: RefCell<Option<String>>,
 }
 
@@ -233,6 +238,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             hold_params_from_config: RefCell::new(false),
             probe_override: RefCell::new(None),
             last_aimed_episode: RefCell::new(None),
+            murmur_state: RefCell::new(MurmurState::default()),
             last_observed_phase: RefCell::new(None),
         }
     }
@@ -853,7 +859,25 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// this tender alone (the count's degrade-to-1, index 0 — the
     /// existing "assuming solo" log stands).
     pub fn active_systemtender_ids(&self) -> Vec<String> {
-        todo!("GREEN: the murmur's sorted-id census rank")
+        let window = self.active_window;
+        let sql = format!(
+            "SELECT systemtender_id FROM interference_active_systemtenders \
+             WHERE group_id = $1 AND last_seen > NOW() - INTERVAL '{window} seconds' \
+             ORDER BY systemtender_id"
+        );
+        self.exec_read(|client| {
+            let rows = client.query(
+                &sql,
+                &[&self.group_id as &(dyn postgres::types::ToSql + std::marker::Sync)],
+            )?;
+            Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<String>>())
+        })
+        .unwrap_or_else(|e| {
+            log::info!(
+                "COORDINATION DB FAILURE (active_systemtender_ids): {e} — assuming solo; if peers exist, coordination is LOST"
+            );
+            vec![self.systemtender_id.clone()]
+        })
     }
 
     /// The walk half's current state (the python `get_state`).
