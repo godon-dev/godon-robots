@@ -839,8 +839,9 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// `last_aimed_episode` holds the `alarm.at` last armed, one round
     /// per episode, else the alarm would re-arm the moment its levels
     /// are exhausted. True when armed. Refusals log at debug (the page
-    /// is read several times a second).
-    pub(crate) fn arm_aimed(&self) -> bool {
+    /// is read several times a second). Public beside
+    /// `set_probe_override` — the aimed seam's twin.
+    pub fn arm_aimed(&self) -> bool {
         let _served = *self.last_aimed_episode.borrow();
         todo!("the aimed round: not yet implemented")
     }
