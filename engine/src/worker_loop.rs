@@ -214,6 +214,19 @@ pub trait Coordinator {
     fn idle_wake_pending(&self) -> bool {
         false
     }
+    /// The murmur: a wishless tender's hold trial may carry the tiny idle
+    /// pattern the engine derived for its dials. The coordinator moves the
+    /// dials it holds by δ·offset and answers whether anything rode.
+    /// Default: never (fakes and stubs).
+    fn murmur(&self, _params: &mut Map<String, Value>, _k: u64) -> bool {
+        false
+    }
+    /// The engine's derived idle pause for this tender's resting trials
+    /// (the page's `idle_pause_secs`). Default: None — the fallback
+    /// cadence stands.
+    fn idle_pause_secs(&self) -> Option<f64> {
+        None
+    }
     /// The engine's base URL for the stream (keeping chain 1): the tender posts every
     /// trial's row there. Default: the estate's env, as the coordinator reads it.
     fn causal_base_url(&self) -> String {
@@ -876,6 +889,9 @@ pub struct Worker<K: Coordinator> {
     /// cache — one coordinator read per iteration, the budget the
     /// fakes were built on).
     pub last_walk_complete: bool,
+    /// The tender's murmured trials — the murmur pattern's own
+    /// counter, never reset: the phase is the run's.
+    pub murmur_k: std::cell::Cell<u64>,
 
     // wish state (steer mode)
     pub wish: Option<HeldWish>,
@@ -1054,6 +1070,7 @@ impl<K: Coordinator> Worker<K> {
             watch_base: None,
             watch_interval_secs,
             watch_drift_band,
+            murmur_k: std::cell::Cell::new(0),
             last_walk_complete: false,
             wish: None,
             seek_driver: None,
@@ -3956,6 +3973,10 @@ mod tests {
         }
     }
 
+    /// One murmur the door was handed: the counter and the params as
+    /// they stood (a tuple, aliased — the field's shape).
+    type MurmurEcho = (u64, Map<String, Value>);
+
     #[derive(Clone)]
     struct FakeCoord {
         decisions: Arc<Mutex<VecDeque<Decision>>>,
@@ -3969,6 +3990,13 @@ mod tests {
         /// reads — `idle_wake_pending` answers it, so the idle pacing
         /// cuts its sleep short while the alarm stands
         aimed_seen: Arc<Mutex<bool>>,
+        /// the murmur mirror: the (k, params) the door was handed — the
+        /// checks read the log; the override lands with the real wiring
+        murmurs: Arc<Mutex<Vec<MurmurEcho>>>,
+        /// the mirror's δ (the square wave of period 2 applies it)
+        murmur_delta_applied: Arc<Mutex<f64>>,
+        /// the page's derived idle pause the pacing asks for
+        pause: Arc<Mutex<Option<f64>>>,
     }
 
     impl FakeCoord {
@@ -3981,10 +4009,26 @@ mod tests {
                 durations: Arc::new(Mutex::new(Vec::new())),
                 state: Arc::new(Mutex::new(CoordState::Idle)),
                 aimed_seen: Arc::new(Mutex::new(false)),
+                murmurs: Arc::new(Mutex::new(Vec::new())),
+                murmur_delta_applied: Arc::new(Mutex::new(0.5)),
+                pause: Arc::new(Mutex::new(None)),
             }
         }
         fn set_state(&self, state: CoordState) {
             *self.state.lock().unwrap() = state;
+        }
+        /// The derived idle pause the pacing door asks for.
+        fn set_pause(&self, p: Option<f64>) {
+            *self.pause.lock().unwrap() = p;
+        }
+        /// The mirror's δ (the square wave of period 2 applies it).
+        fn set_murmur_delta(&self, d: f64) {
+            let _ = *self.murmur_delta_applied.lock().unwrap();
+            *self.murmur_delta_applied.lock().unwrap() = d;
+        }
+        /// The (k, params) the murmur door was handed, in order.
+        fn murmurs(&self) -> Vec<(u64, Map<String, Value>)> {
+            self.murmurs.lock().unwrap().clone()
         }
     }
 
@@ -6109,6 +6153,242 @@ mod tests {
         });
         assert_eq!(total, WATCH_SLICE_SECS);
         assert_eq!(slept.lock().unwrap().last(), Some(&WATCH_SLICE_SECS));
+    }
+
+    // ─── the murmur (PR 4): the ride, its exclusions, the pause, the retirement ───
+
+    /// The probe push at 60 — an impulse decision with a probe in hand.
+    fn probe_push_at_60() -> Decision {
+        Decision {
+            mode: "impulse",
+            params: Some(Map::from_iter([("param_0".to_string(), json!(60.0))])),
+            impulse_phase: Some("probe_push"),
+            probe_param: Some("param_0".to_string()),
+            probe_param_idx: Some(0),
+            probe_level: Some(60.0),
+            lease_phase: None,
+            detection_trial: false,
+            ambience_probe: false,
+        }
+    }
+
+    /// The wmill's answers for two resting trials (recon + effectuation
+    /// each, readings banked).
+    fn two_resting_trials_wmill() -> FakeWmill {
+        FakeWmill::new(vec![
+            Ok(json!({"status": "completed", "successful_changes": 1})),
+            Ok(json!({"status": "completed", "metrics": {"throughput": 0.80}})),
+            Ok(json!({"status": "completed", "successful_changes": 1})),
+            Ok(json!({"status": "completed", "metrics": {"throughput": 0.92}})),
+        ])
+    }
+
+    #[test]
+    fn the_murmur_rides_hold_and_park_decisions_of_a_wishless_tender() {
+        let ledger = Arc::new(FakeLedger::new().stop_after(2));
+        let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![true, true]);
+        let wmill = two_resting_trials_wmill();
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger,
+            coord.clone(),
+            wmill,
+            BTreeMap::new(),
+        );
+        w.run().unwrap();
+        let ms = coord.murmurs();
+        assert_eq!(
+            ms.len(),
+            2,
+            "both resting decisions ride the murmur: {ms:?}"
+        );
+        assert_eq!(ms[0].0, 0, "the first murmur counts zero");
+        assert_eq!(ms[1].0, 1, "the counter never resets");
+    }
+
+    #[test]
+    fn the_murmur_never_rides_a_probe_decision() {
+        let ledger = Arc::new(FakeLedger::new().stop_after(2));
+        let coord = FakeCoord::new(vec![probe_push_at_60(), park_at_50()], vec![true; 4]);
+        let wmill = two_resting_trials_wmill();
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger.clone(),
+            coord.clone(),
+            wmill,
+            BTreeMap::new(),
+        );
+        w.run().unwrap();
+        let ms = coord.murmurs();
+        assert_eq!(
+            ms.len(),
+            1,
+            "the probe decision never murmurs, the hold does: {ms:?}"
+        );
+        assert_eq!(ms[0].0, 0, "murmured trials are counted, not trials");
+        let g = ledger.0.lock().unwrap();
+        assert_eq!(
+            g.trials[0].params,
+            json!({"param_0": 60.0}),
+            "the probe applies exactly its level — nothing murmured onto it"
+        );
+    }
+
+    #[test]
+    fn the_murmur_never_rides_under_a_wish() {
+        // hold-with-moves: the wish's values are served exactly
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "http://godon-godon-causal:9091/steer/plan/sw-1".to_string(),
+            json!({"instruction": "hold", "plan": {"moves": [{"param": "param_0", "setting": 45.78}]}}),
+        );
+        let ledger = Arc::new(FakeLedger::new().stop_after(1));
+        ledger.set_wish(Some(("sw-1".to_string(), "sender".to_string())));
+        let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
+        let wmill = two_resting_trials_wmill();
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger.clone(),
+            coord.clone(),
+            wmill,
+            pages,
+        );
+        w.check_wish_assignment();
+        assert!(w.wish.is_some(), "the wish is held");
+        w.run().unwrap();
+        assert!(coord.murmurs().is_empty(), "a wish outranks the murmur");
+        {
+            let g = ledger.0.lock().unwrap();
+            assert_eq!(
+                g.trials[0].params,
+                json!({"param_0": 45.78}),
+                "the wish's own value is served, untouched"
+            );
+        }
+        // the wish park: the receiver's stillness — no murmur either
+        let ledger = Arc::new(FakeLedger::new().stop_after(1));
+        ledger.set_wish(Some(("sw-2".to_string(), "receiver".to_string())));
+        let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
+        let wmill = two_resting_trials_wmill();
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger,
+            coord.clone(),
+            wmill,
+            BTreeMap::new(),
+        );
+        w.check_wish_assignment();
+        w.run().unwrap();
+        assert!(coord.murmurs().is_empty(), "the wish park holds neutral");
+    }
+
+    #[test]
+    fn a_murmured_hold_row_carries_the_applied_value() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::new(FakeLedger::new().stop_after(1));
+        let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
+        coord.set_murmur_delta(1.0);
+        let wmill = two_resting_trials_wmill();
+        let (sleeper, _sleeps) = recording_sleeper();
+        let mut w = make_worker_with(
+            base_config(json!({})),
+            ledger,
+            coord,
+            wmill,
+            Arc::new(StreamRecorder {
+                calls: calls.clone(),
+            }),
+            sleeper,
+            true,
+        );
+        w.run().unwrap();
+        let row = wait_for_stream_row(&calls);
+        assert_eq!(
+            row["dials"],
+            json!({"param_0": 51.0}),
+            "the row carries the murmured value as applied: {row}"
+        );
+    }
+
+    #[test]
+    fn the_idle_pacing_uses_the_pages_pause_floored_to_slices_and_falls_back_to_the_watch_interval()
+    {
+        fn paced_run(pause: Option<f64>) -> Arc<Mutex<Vec<f64>>> {
+            let ledger = Arc::new(FakeLedger::new().stop_after(1));
+            let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
+            coord.set_pause(pause);
+            let wmill = two_resting_trials_wmill();
+            let (sleeper, sleeps) = recording_sleeper();
+            let mut w = make_worker_with(
+                base_config(json!({})),
+                ledger,
+                coord,
+                wmill,
+                Arc::new(FakeHttp {
+                    pages: Arc::new(BTreeMap::new()),
+                }),
+                sleeper,
+                false,
+            );
+            w.run().unwrap();
+            sleeps
+        }
+        // 2.0 s → four whole slices
+        let sleeps = paced_run(Some(2.0));
+        assert_eq!(
+            slices_paid(&sleeps),
+            4,
+            "2.0 s floors to four 0.5 s slices: {:?}",
+            sleeps.lock().unwrap()
+        );
+        // 2.3 s floors DOWN to 2.0 — four slices, never five
+        let sleeps = paced_run(Some(2.3));
+        assert_eq!(
+            slices_paid(&sleeps),
+            4,
+            "2.3 s floors down to 2.0: {:?}",
+            sleeps.lock().unwrap()
+        );
+        // 0.3 s never goes below one slice
+        let sleeps = paced_run(Some(0.3));
+        assert_eq!(
+            slices_paid(&sleeps),
+            1,
+            "0.3 s floors to one slice: {:?}",
+            sleeps.lock().unwrap()
+        );
+        // no pause on the page — the watch interval stands (10 s, 20 slices)
+        let sleeps = paced_run(None);
+        assert_eq!(
+            slices_paid(&sleeps),
+            20,
+            "the fallback cadence is the watch interval: {:?}",
+            sleeps.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_resting_reading_far_off_the_old_base_arms_nothing() {
+        // the raw watch is retired (the chain-2 ruling): a resting
+        // reading drifting far off any base is the engine's residual
+        // alarm and the aimed round's looker now — never a probe
+        // override planted by the tender's own watcher
+        let ledger = Arc::new(FakeLedger::new().stop_after(2));
+        let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![false, false]);
+        let wmill = two_resting_trials_wmill();
+        let mut w = make_worker(
+            base_config(json!({})),
+            ledger.clone(),
+            coord.clone(),
+            wmill,
+            BTreeMap::new(),
+        );
+        w.run().unwrap();
+        assert!(
+            coord.overrides.lock().unwrap().is_empty(),
+            "a far-off resting reading arms nothing"
+        );
+        assert_eq!(ledger.0.lock().unwrap().completes.len(), 2);
     }
 }
 
