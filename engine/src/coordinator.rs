@@ -848,6 +848,14 @@ impl<C: Connect> ProbeCoordinator<C> {
         })
     }
 
+    /// The census, named: every active systemtender's id in sorted
+    /// order — the same table and window the count reads. On failure:
+    /// this tender alone (the count's degrade-to-1, index 0 — the
+    /// existing "assuming solo" log stands).
+    pub fn active_systemtender_ids(&self) -> Vec<String> {
+        todo!("GREEN: the murmur's sorted-id census rank")
+    }
+
     /// The walk half's current state (the python `get_state`).
     pub fn get_state(&self) -> CoordState {
         *self.state.borrow()
