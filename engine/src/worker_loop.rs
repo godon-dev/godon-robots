@@ -273,6 +273,10 @@ impl<C: Connect> Coordinator for ProbeCoordinator<C> {
     fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
         ProbeCoordinator::murmur(self, params, k)
     }
+    fn idle_pause_secs(&self) -> Option<f64> {
+        let walk = self.char_walk.borrow();
+        walk.as_ref().and_then(|w| w.idle_pause_secs())
+    }
     fn causal_base_url(&self) -> String {
         self.causal_url.clone()
     }
@@ -2897,7 +2901,16 @@ impl<K: Coordinator> Worker<K> {
         // the sleep goes in slices and is cut short when the next
         // decision would act (`paced_watch_sleep`, 2026-11-25).
         if self.wish.is_none() && self.coordinator.get_state().as_str() == "idle" {
-            let interval = self.watch_interval_secs;
+            // The pacing between a resting tender's trials is the
+            // engine's derived idle pause when the page carries one
+            // (floored DOWN to whole watch slices — the murmur's samples
+            // flow at the rate the derivation assumes), else the watch
+            // interval as today.
+            let interval = self
+                .coordinator
+                .idle_pause_secs()
+                .map(Self::floor_to_slices)
+                .unwrap_or(self.watch_interval_secs);
             let slept = paced_watch_sleep(interval, WATCH_SLICE_SECS, &*self.sleeper, || {
                 self.coordinator.idle_wake_pending()
             });
@@ -2906,6 +2919,12 @@ impl<K: Coordinator> Worker<K> {
             }
         }
         Ok(())
+    }
+
+    /// The page's pause floored DOWN to whole watch slices — the slice
+    /// the robots already keep — and never below one slice.
+    pub(crate) fn floor_to_slices(p: f64) -> f64 {
+        (p / WATCH_SLICE_SECS).floor() * WATCH_SLICE_SECS
     }
 
     /// A trial that ended without a measurement: its stream row claims nothing — the
@@ -4093,6 +4112,9 @@ mod tests {
             }
             self.murmurs.lock().unwrap().push((k, params.clone()));
             any
+        }
+        fn idle_pause_secs(&self) -> Option<f64> {
+            *self.pause.lock().unwrap()
         }
         fn idle_wake_pending(&self) -> bool {
             *self.aimed_seen.lock().unwrap()
