@@ -3944,7 +3944,7 @@ mod tests {
                 state: Arc::new(Mutex::new(CoordState::Idle)),
                 aimed_seen: Arc::new(Mutex::new(false)),
                 murmurs: Arc::new(Mutex::new(Vec::new())),
-                murmur_delta_applied: Arc::new(Mutex::new(0.5)),
+                murmur_delta_applied: Arc::new(Mutex::new(0.0)),
                 pause: Arc::new(Mutex::new(None)),
             }
         }
@@ -3994,15 +3994,20 @@ mod tests {
                 .push((param.to_string(), levels.to_vec()));
         }
         fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
-            // the mirror: every finite numeric dial moves ± the mirror's
-            // δ by the door's own square wave (period 2), and the door's
-            // visit lands in the log
+            // the mirror of the real door: a δ of 0.0 (the default — no
+            // page captured) applies nothing and the params stand
+            // bit-identical, as the real door's no-capture path leaves
+            // them; a δ the test sets moves every finite numeric dial by
+            // the door's own square wave (period 2). The visit lands in
+            // the log either way.
             let d = *self.murmur_delta_applied.lock().unwrap();
             let mut any = false;
-            for (_, v) in params.iter_mut() {
-                if let Some(cur) = v.as_f64() {
-                    *v = json!(cur + d * murmur_offset(k, 2));
-                    any = true;
+            if d != 0.0 {
+                for (_, v) in params.iter_mut() {
+                    if let Some(cur) = v.as_f64() {
+                        *v = json!(cur + d * murmur_offset(k, 2));
+                        any = true;
+                    }
                 }
             }
             self.murmurs.lock().unwrap().push((k, params.clone()));
@@ -6044,6 +6049,7 @@ mod tests {
     fn the_murmur_rides_hold_and_park_decisions_of_a_wishless_tender() {
         let ledger = Arc::new(FakeLedger::new().stop_after(2));
         let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![true, true]);
+        coord.set_murmur_delta(0.5);
         let wmill = two_resting_trials_wmill();
         let mut w = make_worker(
             base_config(json!({})),
@@ -6061,6 +6067,9 @@ mod tests {
         );
         assert_eq!(ms[0].0, 0, "the first murmur counts zero");
         assert_eq!(ms[1].0, 1, "the counter never resets");
+        // the square wave applied: +δ on k 0, −δ on k 1
+        assert_eq!(ms[0].1["param_0"], json!(50.5));
+        assert_eq!(ms[1].1["param_0"], json!(49.5));
     }
 
     #[test]
@@ -6123,17 +6132,16 @@ mod tests {
             );
         }
         // the wish park: the receiver's stillness — no murmur either
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "http://godon-godon-causal:9091/steer/plan/sw-2".to_string(),
+            json!({"instruction": "hold", "plan": {"moves": [{"param": "param_0", "setting": 45.78}]}}),
+        );
         let ledger = Arc::new(FakeLedger::new().stop_after(1));
         ledger.set_wish(Some(("sw-2".to_string(), "receiver".to_string())));
         let coord = FakeCoord::new(vec![park_at_50()], vec![true; 4]);
         let wmill = two_resting_trials_wmill();
-        let mut w = make_worker(
-            base_config(json!({})),
-            ledger,
-            coord.clone(),
-            wmill,
-            BTreeMap::new(),
-        );
+        let mut w = make_worker(base_config(json!({})), ledger, coord.clone(), wmill, pages);
         w.check_wish_assignment();
         w.run().unwrap();
         assert!(coord.murmurs().is_empty(), "the wish park holds neutral");
