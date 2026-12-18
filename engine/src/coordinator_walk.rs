@@ -842,8 +842,36 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// is read several times a second). Public beside
     /// `set_probe_override` — the aimed seam's twin.
     pub fn arm_aimed(&self) -> bool {
-        let _served = *self.last_aimed_episode.borrow();
-        todo!("the aimed round: not yet implemented")
+        // (1) an override already pending — never a re-arm of pending
+        // work (the wish's remeasure, or an aimed round not yet served)
+        if self.probe_override.borrow().is_some() {
+            log::debug!("AIMED ROUND: override pending — not re-armed");
+            return false;
+        }
+        // (2) nothing captured
+        let aimed = {
+            let walk = self.char_walk.borrow();
+            walk.as_ref().and_then(|w| w.take_aimed())
+        };
+        let Some(aimed) = aimed else {
+            log::debug!("AIMED ROUND: no aimed page captured");
+            return false;
+        };
+        // (3) one round per episode — the alarm stays aimed for the hold
+        // window and would otherwise re-arm the moment its levels run out
+        if self.last_aimed_episode.borrow() == Some(aimed.episode) {
+            log::debug!("AIMED ROUND: episode {} already served", aimed.episode);
+            return false;
+        }
+        self.set_probe_override(&aimed.dial, &aimed.levels, None, None);
+        *self.last_aimed_episode.borrow_mut() = Some(aimed.episode);
+        log::info!(
+            "AIMED ROUND: armed {} at {:?} — {}",
+            aimed.dial,
+            aimed.levels,
+            aimed.reason
+        );
+        true
     }
 
     pub(crate) fn override_next_probe(&self) -> Option<Probe> {
@@ -1432,12 +1460,21 @@ impl<C: Connect> ProbeCoordinator<C> {
         // wish's remeasure re-opens the walk (miss-as-gavel; found
         // live 2026-10-22: the aimed hint starved behind a finished
         // walk — the card named the level, no window ever opened).
-        if !self.walk_pending()? && self.probe_override.borrow().is_none() {
+        let finished = !self.walk_pending()?;
+        // The aimed round rides the same door: the alarm's re-measure
+        // levels arm here, at the DONE boundary, before the park — the
+        // override seam the wish's remeasure already uses.
+        if finished && self.probe_override.borrow().is_none() {
+            self.arm_aimed();
+        }
+        if finished && self.probe_override.borrow().is_none() {
             self.publish_demand(false);
             return Ok(self.park_result("walk complete"));
         }
-        if !self.walk_pending()? {
-            log::info!("WALK RE-OPENED: probe override pending — the wish's remeasure");
+        if finished {
+            log::info!(
+                "WALK RE-OPENED: probe override pending — the wish's remeasure or the aimed round"
+            );
         }
 
         // Try to become sender — only with a level in hand (`probe_in_hand`)
@@ -1557,6 +1594,13 @@ impl<C: Connect> ProbeCoordinator<C> {
             // (a wish's remeasure that arrives after the look waits one block: the
             // kept probe goes first, the override serves the next boundary)
             let mut probe = self.duty_probe_in_hand.borrow_mut().take();
+            // The alarm outranks the rota: the aimed round arms here, before
+            // the walk's own next level is asked. An override already pending
+            // (the wish's remeasure, or a round not yet served) keeps its
+            // place; arm_aimed refuses on its own.
+            if probe.is_none() && self.probe_override.borrow().is_none() {
+                self.arm_aimed();
+            }
             if probe.is_none() && self.probe_override.borrow().is_some() {
                 probe = self.override_next_probe();
             }
