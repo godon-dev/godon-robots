@@ -859,7 +859,7 @@ impl<C: Connect> ProbeCoordinator<C> {
         };
         // (3) one round per episode — the alarm stays aimed for the hold
         // window and would otherwise re-arm the moment its levels run out
-        if self.last_aimed_episode.borrow() == Some(aimed.episode) {
+        if *self.last_aimed_episode.borrow() == Some(aimed.episode) {
             log::debug!("AIMED ROUND: episode {} already served", aimed.episode);
             return false;
         }
