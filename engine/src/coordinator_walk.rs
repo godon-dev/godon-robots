@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use crate::coordinator::{ProbeCoordinator, MAX_HOLD_TRIALS};
 use crate::coverage_walk::{round9, Bounds, CoverageWalk, ParamWalkStatus};
 use crate::ledger::{Connect, DbError};
-use crate::walk_policy::{HttpError, HttpTransport, WalkError, WalkPolicy};
+use crate::walk_policy::{Aimed, HttpError, HttpTransport, WalkError, WalkPolicy};
 use crate::worker_loop::WATCH_SLICE_SECS;
 
 /// Consult memo lifetime (seconds): char_complete and demand
@@ -242,6 +242,23 @@ impl CharWalk {
         match self {
             CharWalk::Ladder(w) => Ok(w.can_probe(skip)),
             CharWalk::Notebook(p) => p.can_probe(skip),
+        }
+    }
+
+    /// Whether the walk holds an aimed page (the alarm stands as of the
+    /// last page read). The legacy ladder never carries one.
+    pub fn aimed_seen(&self) -> bool {
+        match self {
+            CharWalk::Ladder(_) => false,
+            CharWalk::Notebook(p) => p.aimed_seen(),
+        }
+    }
+
+    /// Hand the aimed page out once (see [`WalkPolicy::take_aimed`]).
+    pub fn take_aimed(&self) -> Option<Aimed> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.take_aimed(),
         }
     }
 
@@ -811,6 +828,21 @@ impl<C: Connect> ProbeCoordinator<C> {
             ambience_anchor,
             ambience_epoch,
         });
+    }
+
+    /// The aimed round: the walk's captured aimed page becomes a probe
+    /// through this override seam — the same door a wish's remeasure
+    /// uses, no new state of its own (the override IS the state). Three
+    /// refusals, in order: (1) an override already pending — never a
+    /// re-arm of pending work (the wish's remeasure, or an aimed round
+    /// not yet served); (2) nothing captured; (3) the same episode —
+    /// `last_aimed_episode` holds the `alarm.at` last armed, one round
+    /// per episode, else the alarm would re-arm the moment its levels
+    /// are exhausted. True when armed. Refusals log at debug (the page
+    /// is read several times a second).
+    pub(crate) fn arm_aimed(&self) -> bool {
+        let _served = *self.last_aimed_episode.borrow();
+        todo!("the aimed round: not yet implemented")
     }
 
     pub(crate) fn override_next_probe(&self) -> Option<Probe> {
@@ -1920,6 +1952,10 @@ mod walk_tests {
     struct CausalStub {
         characterize: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
         ambience: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
+        /// the notebook's walk-view pages — the aimed capture rides these
+        /// reads; an exhausted queue degrades to an empty page (the shape
+        /// every pre-aimed test saw)
+        walk_view: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
         calls: Arc<Mutex<Vec<(String, String)>>>,
     }
 
@@ -1931,8 +1967,17 @@ mod walk_tests {
             CausalStub {
                 characterize: Arc::new(Mutex::new(characterize.into())),
                 ambience: Arc::new(Mutex::new(ambience.into())),
+                walk_view: Arc::new(Mutex::new(VecDeque::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// A stub pre-loaded with the notebook's walk-view pages (the
+        /// aimed capture rides these reads).
+        fn with_walk_view(views: Vec<Value>) -> Self {
+            let stub = CausalStub::new(vec![], vec![]);
+            *stub.walk_view.lock().unwrap() = views.into_iter().map(Ok).collect();
+            stub
         }
 
         fn call_count(&self, fragment: &str) -> usize {
@@ -1961,6 +2006,8 @@ mod walk_tests {
                 &self.characterize
             } else if url.contains("/ambience-duty/") {
                 &self.ambience
+            } else if url.contains("/walk-view/") && !self.walk_view.lock().unwrap().is_empty() {
+                &self.walk_view
             } else {
                 return Ok(json!({}));
             };
@@ -2000,6 +2047,45 @@ mod walk_tests {
 
     fn one_param() -> Value {
         config(&[("param_0", 0.0, 100.0, false)], json!({}))
+    }
+
+    /// the notebook walk over the same one-param strain (no ladder
+    /// opt-in): the aimed capture lives on the policy's view reads
+    fn one_param_notebook() -> Value {
+        config(
+            &[("param_0", 0.0, 100.0, false)],
+            json!({"walk_policy": Value::Null}),
+        )
+    }
+
+    /// The notebook page the alarm stands on: the walk's own work banked
+    /// (anchors measured, no gaps → the walk itself is done) plus the
+    /// aimed block — the shape causal's walk-view serves.
+    pub(crate) fn aimed_view(dial: &str, levels: &[f64], at: f64) -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0,
+            "aimed": {
+                "dial": dial,
+                "levels": levels,
+                "reason": format!("RESIDUAL ALARM: tender-b ← {dial} moved 3.0σ"),
+                "alarm": {
+                    "listener": "tender-b", "dial_param": dial, "direction": "up",
+                    "at": at, "since": at - 30.0, "dz": 3.0,
+                    "gain_old": 1.0, "bar": 0.1, "gain_new": 2.0,
+                    "sigma": 0.5, "center": 50.0, "excursion": 4.0
+                }
+            }
+        })
+    }
+
+    /// The finished notebook page: every anchor banked, no gaps —
+    /// walk_pending reads false.
+    pub(crate) fn finished_view() -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0
+        })
     }
 
     fn converged_result(gaps: Value) -> Value {
@@ -2623,6 +2709,137 @@ mod walk_tests {
         assert_eq!((p.param_name.as_str(), p.level), ("param_0", 50.0));
     }
 
+    // ── the aimed round (the alarm's levels become a probe) ──────────
+
+    #[test]
+    fn arm_aimed_arms_the_override_with_the_pages_levels_and_no_ambience_anchor() {
+        // the capture rides the init reads (the mandatory view + the
+        // status read): the aimed page is the second
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5),
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        assert!(coord.arm_aimed());
+        let ov = coord.probe_override.borrow();
+        let ov = ov.as_ref().expect("the override is armed");
+        assert_eq!(ov.param_name, "param_0");
+        assert_eq!(ov.levels, vec![46.0, 50.0, 54.0]);
+        assert_eq!(ov.idx, 0);
+        assert!(
+            ov.ambience_anchor.is_none(),
+            "an aimed round is not an ambience probe"
+        );
+        assert!(ov.ambience_epoch.is_none());
+    }
+
+    #[test]
+    fn arm_aimed_never_re_arms_while_an_override_is_pending() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5),
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        // the wish's remeasure is pending
+        coord.set_probe_override("param_0", &[10.0], None, None);
+        // refusal (1): the pending override keeps its own levels
+        assert!(!coord.arm_aimed());
+        let p = coord.override_next_probe().unwrap();
+        assert_eq!((p.param_name.as_str(), p.level), ("param_0", 10.0));
+    }
+
+    #[test]
+    fn arm_aimed_arms_once_per_episode() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),                                    // init: the mandatory read
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5), // init: the status read
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5), // the same episode again
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1300.0), // a new episode
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        assert!(coord.arm_aimed());
+        // serve the round: the three levels drain, the override clears
+        for _ in 0..3 {
+            coord.override_next_probe().unwrap();
+        }
+        assert!(coord.probe_override.borrow().is_none());
+        // the same `at` captured again — refusal (3), no second arm
+        // (the walk is done: the ask's page read only re-captures)
+        assert!(coord.ask_next_probe().unwrap().is_none());
+        assert!(!coord.arm_aimed(), "one round per episode");
+        // a new episode arms again
+        assert!(coord.ask_next_probe().unwrap().is_none());
+        assert!(coord.arm_aimed());
+    }
+
+    #[test]
+    fn the_first_block_serves_the_aimed_levels_before_the_walks_next_level() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5),
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub.clone());
+        coord.init_characterization().unwrap();
+        *coord.state.borrow_mut() = CoordState::ProbePush;
+        // lease_acquired_at None: the first-block grace does not park
+        assert!(coord.lease_acquired_at.borrow().is_none());
+        let d = coord.handle_probe_push(1).unwrap();
+        assert_eq!(d.probe_param.as_deref(), Some("param_0"), "the aimed dial");
+        assert_eq!(d.probe_level, Some(46.0), "levels[0]");
+        assert!(d.detection_trial);
+        assert!(!d.ambience_probe, "no ambience anchor");
+        // the aimed page outranked the rota: no read beyond the init's own
+        assert_eq!(
+            stub.call_count("/walk-view/"),
+            2,
+            "ask_next_probe never ran — the override served first"
+        );
+    }
+
+    #[test]
+    fn an_aimed_dial_unknown_to_this_strain_clears_the_override_and_the_walk_resumes() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),
+            aimed_view("ghost", &[46.0, 50.0, 54.0], 1234.5), // a dial this strain does not carry
+            json!({"curves": [], "refinement_level": 0}),     // the walk's own page
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        *coord.state.borrow_mut() = CoordState::ProbePush;
+        let d = coord.handle_probe_push(1).unwrap();
+        // no panic: the guard dropped the override, the walk's own level
+        // is served
+        assert_eq!(d.probe_param.as_deref(), Some("param_0"));
+        assert_eq!(d.probe_level, Some(50.0));
+        assert!(
+            coord.probe_override.borrow().is_none(),
+            "the unknown dial cleared the override"
+        );
+        // the ghost round went through the arm; the capture is served
+        assert!(!coord.arm_aimed());
+    }
+
+    #[test]
+    fn idle_wake_pending_is_true_while_an_aimed_page_is_captured() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(), // init: the mandatory read — no capture
+            finished_view(), // init: the status read — no capture
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5), // the rota's read
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        // finished walk, no sender, one member — the door is shut
+        // (this read is also the rota's page read: the capture lands)
+        assert!(!coord.idle_wake_pending());
+        assert!(
+            coord.idle_wake_pending(),
+            "a standing alarm must not be slept through"
+        );
+    }
+
     // ── tell + refinement (python test_char_tell / test_refinement) ──
 
     #[test]
@@ -2691,6 +2908,7 @@ mod room_walk_tests {
     //! DSN-gated: the walk state machine against a real room — the
     //! python suite's state-machine cases, upgraded from the noop DB
     //! to the real tables (CI runs these against the service postgres).
+    use super::walk_tests::{aimed_view, finished_view};
     use super::*;
     use crate::coordinator::db_tests::ROOM;
     use crate::coordinator::{register_interference_systemtender, ProbeCoordinator};
@@ -2724,6 +2942,10 @@ mod room_walk_tests {
     struct Stub {
         characterize: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
         ambience: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
+        /// the notebook's walk-view pages — the aimed capture rides these
+        /// reads; an exhausted queue falls through to the ambience queue
+        /// (every pre-aimed test's shape)
+        walk_view: Arc<Mutex<VecDeque<Result<Value, HttpError>>>>,
     }
 
     impl HttpTransport for Stub {
@@ -2736,6 +2958,8 @@ mod room_walk_tests {
         ) -> Result<Value, HttpError> {
             let q = if url.contains("/characterize") {
                 &self.characterize
+            } else if url.contains("/walk-view/") && !self.walk_view.lock().unwrap().is_empty() {
+                &self.walk_view
             } else {
                 &self.ambience
             };
@@ -2754,7 +2978,16 @@ mod room_walk_tests {
                     .into_iter()
                     .collect::<VecDeque<_>>(),
             )),
+            walk_view: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    /// A stub pre-loaded with the notebook's walk-view pages (the aimed
+    /// capture rides these reads).
+    fn stub_with_walk_view(views: Vec<Value>) -> Stub {
+        let s = stub(vec![]);
+        *s.walk_view.lock().unwrap() = views.into_iter().map(Ok).collect();
+        s
     }
 
     fn build(dsn_str: &str, cfg: &Value, http: Stub) -> ProbeCoordinator<DsnConnect> {
@@ -2802,6 +3035,44 @@ mod room_walk_tests {
         // the room is already ensured; decide_trial's first-try setup
         // would re-run harmlessly, but keep it one-motion like the worker
         a
+    }
+
+    // ── the aimed round at the DONE boundary ─────────────────────────
+
+    #[test]
+    fn a_finished_walk_re_opens_on_an_aimed_alarm() {
+        let Some(dsn) = dsn() else {
+            eprintln!("skipping: LEDGER_TEST_DSN not set");
+            return;
+        };
+        let _room = ROOM.lock().unwrap_or_else(|p| p.into_inner());
+        // the notebook walk: the init reads see the walk finished; the
+        // walk-pending read sees the alarm's aimed page — the arm rides
+        // the DONE boundary through the override seam
+        let http = stub_with_walk_view(vec![
+            finished_view(),
+            finished_view(),
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5),
+        ]);
+        let cfg = ladder_cfg(json!({"walk_policy": Value::Null})); // the notebook
+        let a = fresh_room(&dsn, &cfg, http, true); // census 2 — tender-b parked
+        let _ = a.decide_trial(1).unwrap();
+        assert_eq!(
+            a.get_state(),
+            CoordState::ProbePush,
+            "the alarm re-opened the finished walk"
+        );
+        {
+            // scoped: the cell's read guard releases before the door is asked
+            let ov = a.probe_override.borrow();
+            let ov = ov.as_ref().expect("the override is pending");
+            assert_eq!(ov.param_name, "param_0");
+            assert_eq!(ov.levels, vec![46.0, 50.0, 54.0]);
+        }
+        assert!(
+            a.probe_in_hand().unwrap(),
+            "a level is in hand — the lease path runs"
+        );
     }
 
     fn ladder_cfg(over: Value) -> Value {
@@ -2972,6 +3243,7 @@ mod room_walk_tests {
             ambience: Arc::new(Mutex::new(
                 vec![Ok(json!({"debt": [entry]})); 6].into_iter().collect(),
             )),
+            walk_view: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -3037,6 +3309,7 @@ mod room_walk_tests {
             ambience: Arc::new(Mutex::new(
                 vec![Ok(json!({"debt": [entry]}))].into_iter().collect(),
             )),
+            walk_view: Arc::new(Mutex::new(VecDeque::new())),
         };
         let cfg = ladder_cfg(json!({}));
         let a = fresh_room(&dsn, &cfg, http, true);

@@ -3853,9 +3853,6 @@ mod tests {
         fn set_stop(&self, s: bool) {
             self.0.lock().unwrap().stop = s;
         }
-        fn state_keys(&self) -> Vec<String> {
-            self.0.lock().unwrap().state.keys().cloned().collect()
-        }
     }
 
     impl Ledger for FakeLedger {
@@ -3968,6 +3965,10 @@ mod tests {
         durations: Arc<Mutex<Vec<f64>>>,
         /// the coordinator's state the worker reads — Idle unless a test sets it
         state: Arc<Mutex<CoordState>>,
+        /// the aimed capture: set when an aimed page lands on the walk's
+        /// reads — `idle_wake_pending` answers it, so the idle pacing
+        /// cuts its sleep short while the alarm stands
+        aimed_seen: Arc<Mutex<bool>>,
     }
 
     impl FakeCoord {
@@ -3979,6 +3980,7 @@ mod tests {
                 observations: Arc::new(Mutex::new(Vec::new())),
                 durations: Arc::new(Mutex::new(Vec::new())),
                 state: Arc::new(Mutex::new(CoordState::Idle)),
+                aimed_seen: Arc::new(Mutex::new(false)),
             }
         }
         fn set_state(&self, state: CoordState) {
@@ -6079,6 +6081,31 @@ mod tests {
             assert_eq!(b.upper - b.lower, (b.upper - b.lower)); // range is derivable, fields sane
         }
         assert!(w.dials.collect_upper_bounds(&json!({})).is_empty());
+    }
+
+    /// The idle pacing's door (watch_pacing_tests holds the mechanics):
+    /// a captured aimed page must cut the sleep to one slice — the
+    /// tender's next decision arms the round instead of sleeping
+    /// through the alarm.
+    #[test]
+    fn the_idle_pacing_wakes_on_a_captured_aimed_page() {
+        let coord = FakeCoord::new(vec![], vec![]);
+        let slept: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let record = slept.clone();
+        let sleeper = move |s: f64| record.lock().unwrap().push(s);
+        // no capture: the whole watch interval sleeps in slices
+        let total = paced_watch_sleep(10.0, WATCH_SLICE_SECS, &sleeper, || {
+            coord.idle_wake_pending()
+        });
+        assert_eq!(total, 10.0);
+        assert_eq!(slept.lock().unwrap().len(), 20);
+        // the aimed page lands: the door opens — one slice
+        *coord.aimed_seen.lock().unwrap() = true;
+        let total = paced_watch_sleep(10.0, WATCH_SLICE_SECS, &sleeper, || {
+            coord.idle_wake_pending()
+        });
+        assert_eq!(total, WATCH_SLICE_SECS);
+        assert_eq!(slept.lock().unwrap().last(), Some(&WATCH_SLICE_SECS));
     }
 }
 
