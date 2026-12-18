@@ -197,6 +197,56 @@ pub fn aimed_of(view: &Value) -> Option<Aimed> {
     })
 }
 
+/// The murmur page's two words, parsed per DIAL page: `delta` — a
+/// finite positive number, the smallest admissible ripple the engine
+/// derived for the dial (its ceiling); `refusal` — the engine's page
+/// refusal with its numbers when it cannot offer a delta at all.
+/// `murmur` missing or null → None (the dial's cell clears). A delta
+/// that is present but not a finite positive number is a malformed
+/// block: nothing is captured for the dial (the cell clears — no
+/// stale murmur ever rides).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MurmurCapture {
+    pub delta: Option<f64>,
+    pub refusal: Option<String>,
+}
+
+pub fn murmur_of(view: &Value) -> Option<MurmurCapture> {
+    let murmur = view.get("murmur")?;
+    if murmur.is_null() {
+        return None;
+    }
+    let delta = match murmur.get("delta") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(d) if d.is_finite() && d > 0.0 => Some(d),
+            _ => return None,
+        },
+    };
+    let refusal = murmur
+        .get("refusal")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if delta.is_none() && refusal.is_none() {
+        return None;
+    }
+    Some(MurmurCapture { delta, refusal })
+}
+
+/// The page's derived idle pause (the engine's three-term min,
+/// floored to whole 0.5 s slices before it is served): a finite
+/// positive number, else None — a page without it clears the one
+/// cell, and the tender falls back to today's cadence.
+pub fn idle_pause_of(view: &Value) -> Option<f64> {
+    let p = view.get("idle_pause_secs")?.as_f64()?;
+    if p.is_finite() && p > 0.0 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 /// Stateless walk policy over causal's notebook page.
 pub struct WalkPolicy {
     url: String,
@@ -213,6 +263,12 @@ pub struct WalkPolicy {
     /// dial's standing alarm). `view` takes `&self`, so the capture
     /// lives in a RefCell.
     aimed_cell: RefCell<BTreeMap<String, Aimed>>,
+    /// The murmur's δ in force, per dial (the same per-dial shape the
+    /// aimed capture keeps — a page without `murmur` clears ONLY its
+    /// own dial's entry) beside the page's one derived idle pause.
+    /// `view` takes `&self`, so the cells live in RefCells.
+    murmur_cell: RefCell<BTreeMap<String, MurmurCapture>>,
+    pause_cell: RefCell<Option<f64>>,
 }
 
 impl WalkPolicy {
@@ -233,6 +289,8 @@ impl WalkPolicy {
             transport,
             rr: 0,
             aimed_cell: RefCell::new(BTreeMap::new()),
+            murmur_cell: RefCell::new(BTreeMap::new()),
+            pause_cell: RefCell::new(None),
         }
     }
 
@@ -266,6 +324,24 @@ impl WalkPolicy {
                         self.aimed_cell.borrow_mut().remove(&aimed_key(&v, param));
                     }
                 }
+                // The murmur's δ and the page's derived idle pause ride
+                // the same reads: the δ per dial (its own entry, its own
+                // clearing), the pause in the one cell — a page without
+                // either clears what it carries nothing for. Nothing
+                // stale is ever applied.
+                let key = aimed_key(&v, param);
+                match murmur_of(&v) {
+                    Some(m) => {
+                        self.murmur_cell.borrow_mut().insert(key.clone(), m);
+                    }
+                    None => {
+                        self.murmur_cell.borrow_mut().remove(&key);
+                    }
+                }
+                match idle_pause_of(&v) {
+                    Some(p) => *self.pause_cell.borrow_mut() = Some(p),
+                    None => *self.pause_cell.borrow_mut() = None,
+                }
                 Ok(v)
             }
             Err(HttpError::Status(code)) => {
@@ -297,6 +373,30 @@ impl WalkPolicy {
     /// window).
     pub fn aimed_episode(&self) -> Option<f64> {
         self.aimed_cell.borrow().values().next().map(|a| a.episode)
+    }
+
+    /// The murmur's δ in force for the dial, as of its last page read:
+    /// the page's own refusal carries no delta → None; nothing captured
+    /// → None — the dial holds neutral exactly as today. A peek, taken
+    /// every murmur trial.
+    pub fn murmur_delta(&self, param: &str) -> Option<f64> {
+        self.murmur_cell.borrow().get(param).and_then(|m| m.delta)
+    }
+
+    /// The page's own refusal for the dial, if it stands (the engine
+    /// could not offer a delta and said why with its numbers).
+    pub fn murmur_refusal(&self, param: &str) -> Option<String> {
+        self.murmur_cell
+            .borrow()
+            .get(param)
+            .and_then(|m| m.refusal.clone())
+    }
+
+    /// The page's derived idle pause, as of the last page read. None
+    /// before the first evaluation or after a page without it — the
+    /// fallback cadence stands.
+    pub fn idle_pause_secs(&self) -> Option<f64> {
+        *self.pause_cell.borrow()
     }
 
     // ── the policy ───────────────────────────────────────────────────
@@ -1027,5 +1127,116 @@ mod tests {
         let st = p.status();
         assert_eq!(st["p0"].step, 2.5);
         assert_eq!(st["p0"].levels_total, Some(5));
+    }
+
+    /// A dial page carrying the murmur block + the derived idle pause.
+    fn murmur_page(delta: Value, refusal: Option<&str>) -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0,
+            "murmur": {
+                "delta": delta,
+                "floor": Value::Null,
+                "ceiling": Value::Null,
+                "refusal": refusal.map(|s| json!(s)).unwrap_or(Value::Null),
+            },
+            "idle_pause_secs": 2.0,
+        })
+    }
+
+    fn two_dial_bounds() -> Bounds {
+        [
+            ("a".to_string(), (0.0, 100.0, false)),
+            ("b".to_string(), (0.0, 100.0, false)),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn view_captures_murmur_delta_per_dial_and_the_idle_pause_and_a_page_without_them_clears() {
+        let t = StubTransport::new(vec![
+            Ok(murmur_page(json!(2.0), None)),
+            Ok(murmur_page(json!(3.0), None)),
+            Ok(view_with_levels(&[50.0, 100.0, 0.0]).unwrap()),
+            Ok(murmur_page(Value::Null, Some("floor 0.5000 > ceiling 0.2000: the alarm needs k² samples within X at this rate — n = 74.6"))),
+        ]);
+        let p = policy_over(t, &two_dial_bounds());
+        // page a lands: a's delta captured, the pause with it
+        p.view("a").unwrap();
+        assert_eq!(p.murmur_delta("a"), Some(2.0));
+        assert_eq!(p.idle_pause_secs(), Some(2.0));
+        // page b lands: b's own delta, a's entry untouched (per dial)
+        p.view("b").unwrap();
+        assert_eq!(p.murmur_delta("b"), Some(3.0));
+        assert_eq!(
+            p.murmur_delta("a"),
+            Some(2.0),
+            "a plain page clears only its own dial"
+        );
+        // a plain page for a clears a's murmur and the pause — b stays
+        p.view("a").unwrap();
+        assert_eq!(p.murmur_delta("a"), None);
+        assert_eq!(p.murmur_delta("b"), Some(3.0));
+        assert_eq!(
+            p.idle_pause_secs(),
+            None,
+            "a page without the pause clears the cell"
+        );
+        // the page's own refusal: no delta, the refusal captured
+        p.view("a").unwrap();
+        assert_eq!(p.murmur_delta("a"), None);
+        assert!(p
+            .murmur_refusal("a")
+            .expect("the page's refusal is captured")
+            .starts_with("floor 0.5000 > ceiling 0.2000"));
+    }
+
+    #[test]
+    fn a_non_numeric_or_non_positive_delta_is_not_captured() {
+        // the parser's word, per shape
+        assert!(
+            murmur_of(&murmur_page(json!("2"), None)).is_none(),
+            "a string delta"
+        );
+        assert!(murmur_of(&murmur_page(json!(0.0), None)).is_none(), "zero");
+        assert!(
+            murmur_of(&murmur_page(json!(-1.0), None)).is_none(),
+            "negative"
+        );
+        assert!(
+            murmur_of(&murmur_page(json!(f64::INFINITY), None)).is_none(),
+            "infinite"
+        );
+        assert!(murmur_of(&json!({})).is_none(), "no murmur block");
+        assert!(
+            murmur_of(&json!({"murmur": Value::Null})).is_none(),
+            "null block"
+        );
+        assert!(
+            murmur_of(&json!({"murmur": {"delta": Value::Null, "refusal": Value::Null}})).is_none(),
+            "both null — nothing in force"
+        );
+        let ok =
+            murmur_of(&murmur_page(json!(1.5), None)).expect("a finite positive delta captures");
+        assert_eq!(ok.delta, Some(1.5));
+        assert_eq!(ok.refusal, None);
+        let refused = murmur_of(&murmur_page(
+            Value::Null,
+            Some("floor 2 > ceiling 1: n = 3.0"),
+        ))
+        .expect("a refusal with no delta captures as the page's word");
+        assert_eq!(refused.delta, None);
+        assert!(refused.refusal.is_some());
+        // and through the walk's own read: a malformed delta clears the dial
+        let t = StubTransport::new(vec![Ok(murmur_page(json!("big"), None))]);
+        let p = policy_over(t, &single_param_bounds(3.0, 100.0, false));
+        p.view("p0").unwrap();
+        assert_eq!(
+            p.murmur_delta("p0"),
+            None,
+            "a malformed block is not captured"
+        );
+        assert_eq!(p.murmur_refusal("p0"), None);
     }
 }

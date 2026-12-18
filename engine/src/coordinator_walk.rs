@@ -106,6 +106,40 @@ pub struct UpperBound {
     pub is_int: bool,
 }
 
+/// The murmur's one cell: the period latched at the tender's first
+/// murmur of the run, beside the line last spoken per dial (the
+/// letter's once-per-change log — the murmur line, the room refusal,
+/// the integer refusal, the page's own refusal).
+#[derive(Default)]
+pub(crate) struct MurmurState {
+    pub period: Option<u64>,
+    pub spoken: std::collections::BTreeMap<String, String>,
+}
+
+/// The murmur's rhythm: the square wave of `period` trials — +1 while
+/// `k % period < period / 2`, else −1. Mean 0 over an even period,
+/// 1/period over an odd one (the odd half-phase leaves one extra +1
+/// per period — tiny, and the tenders' periods differ anyway, so no
+/// two neighbours march in step).
+pub fn murmur_offset(k: u64, period: u64) -> f64 {
+    if period == 0 {
+        return 1.0;
+    }
+    if k % period < period / 2 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The tender's own rhythm from its sorted-id census rank: periods
+/// 2..7 across the group (the chain-2 letter: "period from the
+/// tender's index: 2, 3, 4, 5, 6, 7 trials") — unique ranks without a
+/// coordinator, and a dark census degrades to rank 0.
+pub fn murmur_period(rank: u64) -> u64 {
+    2 + rank % 6
+}
+
 /// The coordinator's per-trial decision (the python's dict, as a
 /// struct; `params: None` means the worker fails the trial).
 #[derive(Debug, Clone)]
@@ -268,6 +302,35 @@ impl CharWalk {
         match self {
             CharWalk::Ladder(_) => None,
             CharWalk::Notebook(p) => p.aimed_episode(),
+        }
+    }
+
+    /// The murmur's δ in force for a dial (see
+    /// [`WalkPolicy::murmur_delta`]). The legacy ladder never carries
+    /// one.
+    pub fn murmur_delta(&self, param: &str) -> Option<f64> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.murmur_delta(param),
+        }
+    }
+
+    /// The page's own refusal for a dial (see
+    /// [`WalkPolicy::murmur_refusal`]). The legacy ladder never
+    /// carries one.
+    pub fn murmur_refusal(&self, param: &str) -> Option<String> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.murmur_refusal(param),
+        }
+    }
+
+    /// The page's derived idle pause (see
+    /// [`WalkPolicy::idle_pause_secs`]). The ladder never carries one.
+    pub fn idle_pause_secs(&self) -> Option<f64> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.idle_pause_secs(),
         }
     }
 
@@ -881,6 +944,137 @@ impl<C: Connect> ProbeCoordinator<C> {
             aimed.reason
         );
         true
+    }
+
+    // ─── the murmur (PR 4: a dial at rest taps a tiny pattern) ───────
+
+    /// The dial's δ in force: the page's murmur for the dial (the
+    /// walk's capture), checked against the dial's ROOM from
+    /// `param_bounds`: `room = min(hi − neutral, neutral − lo)`; a δ
+    /// beyond the room is refused with the numbers — no clamp hides a
+    /// refusal. An integer dial needs `delta.round() ≥ 1`. None when
+    /// nothing is in force — the dial holds neutral exactly as today.
+    /// The page's own refusal (the engine could not offer a delta)
+    /// speaks once per change at info.
+    pub fn murmur_delta(&self, param: &str) -> Option<f64> {
+        let captured = {
+            let walk = self.char_walk.borrow();
+            walk.as_ref()
+                .map(|w| (w.murmur_delta(param), w.murmur_refusal(param)))
+        };
+        let (delta, page_refusal) = captured?;
+        let Some(delta) = delta else {
+            if let Some(refusal) = page_refusal {
+                self.speak_murmur(
+                    param,
+                    format!("MURMUR refused on {param}: the page says: {refusal}"),
+                );
+            }
+            return None;
+        };
+        let bound = self.param_bounds.borrow().get(param).copied();
+        let neutral = self
+            .get_neutral_params()
+            .and_then(|m| m.get(param).and_then(|v| v.as_f64()));
+        let (Some(bound), Some(neutral)) = (bound, neutral) else {
+            return None;
+        };
+        let room = (bound.upper - neutral).min(neutral - bound.lower);
+        if delta > room {
+            self.speak_murmur(
+                param,
+                format!(
+                    "MURMUR refused on {param}: δ {delta:.4} exceeds the room to its bounds {room:.4}"
+                ),
+            );
+            return None;
+        }
+        if bound.is_int && delta.round() < 1.0 {
+            self.speak_murmur(
+                param,
+                format!(
+                    "MURMUR refused on {param}: δ {delta:.4} rounds to {} — an integer dial needs ≥ 1",
+                    delta.round()
+                ),
+            );
+            return None;
+        }
+        let period = self.murmur_period_latched();
+        self.speak_murmur(
+            param,
+            format!("MURMUR: {param} at ±{delta:.4}, period {period} trials"),
+        );
+        Some(delta)
+    }
+
+    /// The period, latched: at the tender's first murmur of the run the
+    /// sorted-id census rank names the rhythm (2 + rank % 6); a tender
+    /// joining or leaving never re-phases a running pattern. A dark
+    /// census reads solo — index 0.
+    fn murmur_period_latched(&self) -> u64 {
+        if let Some(p) = self.murmur_state.borrow().period {
+            return p;
+        }
+        let ids = self.active_systemtender_ids();
+        let rank = ids
+            .iter()
+            .position(|id| id == &self.systemtender_id)
+            .unwrap_or(0) as u64;
+        let period = murmur_period(rank);
+        self.murmur_state.borrow_mut().period = Some(period);
+        period
+    }
+
+    /// The letter's once-per-change log: the line speaks at info only
+    /// when it differs from the last line spoken for the dial. The
+    /// per-trial detail rides at debug in `murmur` itself.
+    fn speak_murmur(&self, dial: &str, line: String) {
+        let mut state = self.murmur_state.borrow_mut();
+        if state
+            .spoken
+            .get(dial)
+            .map(|last| last != &line)
+            .unwrap_or(true)
+        {
+            log::info!("{line}");
+            state.spoken.insert(dial.to_string(), line);
+        }
+    }
+
+    /// The murmur itself — ONE call site, the worker's: a WISHLESS
+    /// tender's HOLD decision with no probe in hand (never a probe
+    /// push or pause, never under a wish, never the seek). For every
+    /// key of `params` that is in `param_bounds` and carries a finite
+    /// number: `value = neutral + delta · murmur_offset(k, period)`,
+    /// clamped to [lo, hi]. The period latches at the tender's first
+    /// murmur of the run — a tender joining or leaving never re-phases
+    /// a running pattern. True when at least one dial murmured.
+    pub fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
+        let Some(neutral) = self.get_neutral_params() else {
+            return false;
+        };
+        let period = self.murmur_period_latched();
+        let offset = murmur_offset(k, period);
+        let mut any = false;
+        for (name, value) in params.iter_mut() {
+            let Some(bound) = self.param_bounds.borrow().get(name).copied() else {
+                continue;
+            };
+            let Some(current) = value.as_f64().filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let Some(base) = neutral.get(name).and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(delta) = self.murmur_delta(name) else {
+                continue;
+            };
+            let murmured = (base + delta * offset).clamp(bound.lower, bound.upper);
+            log::debug!("MURMUR: {name} {current:.4} → {murmured:.4} (k {k}, period {period})");
+            *value = num(murmured);
+            any = true;
+        }
+        any
     }
 
     pub(crate) fn override_next_probe(&self) -> Option<Probe> {
@@ -2163,6 +2357,22 @@ mod walk_tests {
         })
     }
 
+    /// The finished notebook page carrying the murmur block + the
+    /// derived idle pause — the murmur capture rides these reads.
+    pub(crate) fn murmur_view(delta: f64) -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0,
+            "murmur": {
+                "delta": delta,
+                "floor": Value::Null,
+                "ceiling": Value::Null,
+                "refusal": Value::Null
+            },
+            "idle_pause_secs": 2.0
+        })
+    }
+
     fn converged_result(gaps: Value) -> Value {
         json!({
             "shift": 0.5, "delta": 0.25, "z": 2.5, "converged": true,
@@ -3000,6 +3210,170 @@ mod walk_tests {
         assert_eq!(st["params"]["param_0"]["step"], 25.0);
         assert_eq!(st["params"]["param_0"]["levels_total"], 5);
     }
+
+    // ── the murmur (PR 4): the rhythm, δ against the room, the dark census ──
+
+    #[test]
+    fn murmur_offset_is_a_square_wave_of_its_period() {
+        for period in 2..=7u64 {
+            let wave: Vec<f64> = (0..2 * period).map(|k| murmur_offset(k, period)).collect();
+            // the first period/2 trials up, the rest down — one period, twice
+            let (up, down) = wave.split_at(period as usize);
+            assert!(
+                up.iter().all(|v| *v == 1.0),
+                "period {period}: the first half is +1: {wave:?}"
+            );
+            assert!(
+                down.iter().all(|v| *v == -1.0),
+                "period {period}: the second half is −1: {wave:?}"
+            );
+            let mean = wave.iter().sum::<f64>() / wave.len() as f64;
+            let expected = if period % 2 == 0 {
+                0.0
+            } else {
+                1.0 / period as f64
+            };
+            assert!(
+                (mean - expected).abs() < 1e-9,
+                "period {period}: mean {mean} vs expected {expected}"
+            );
+        }
+        // and the rank → period map: 2..7 across the group
+        for rank in 0..12u64 {
+            let p = murmur_period(rank);
+            assert!((2..=7).contains(&p), "rank {rank} → period {p}");
+            assert_eq!(p, 2 + rank % 6);
+        }
+    }
+
+    /// A notebook coordinator whose init reads all carry the murmur
+    /// page (the capture lands on the mandatory view + the status
+    /// read; the murmur door itself reads no page).
+    fn murmuring_coord(delta: f64) -> ProbeCoordinator<Offline> {
+        let stub = CausalStub::with_walk_view(vec![murmur_view(delta); 3]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        coord
+    }
+
+    #[test]
+    fn a_dark_census_gives_index_zero() {
+        // Offline: the census read fails — the count's degrade-to-1
+        // stands, index 0, period 2. The rhythm is the assertion:
+        // +1, −1, +1 across k = 0, 1, 2.
+        let coord = murmuring_coord(2.0);
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        assert!(coord.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(52.0));
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(48.0));
+        assert!(coord.murmur(&mut params, 2));
+        assert_eq!(params["param_0"], json!(52.0));
+    }
+
+    #[test]
+    fn murmur_adds_and_subtracts_delta_around_neutral_on_every_numeric_dial_and_nothing_else() {
+        let stub = CausalStub::with_walk_view(vec![murmur_view(2.0); 5]);
+        let coord = make_coord(
+            &config(
+                &[
+                    ("param_0", 0.0, 100.0, false),
+                    ("param_1", 0.0, 100.0, false),
+                ],
+                json!({"walk_policy": Value::Null}),
+            ),
+            stub,
+        );
+        coord.init_characterization().unwrap();
+        // a hold's shape: every bounded dial at neutral, plus a
+        // list-valued entry the effectuation carries but the map never
+        // dials
+        let mut params = Map::from_iter([
+            ("param_0".to_string(), json!(50.0)),
+            ("param_1".to_string(), json!(50.0)),
+            ("list_param".to_string(), json!(["a", "b"])),
+        ]);
+        assert!(coord.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(52.0));
+        assert_eq!(params["param_1"], json!(52.0));
+        assert_eq!(
+            params["list_param"],
+            json!(["a", "b"]),
+            "the list rides untouched"
+        );
+        // the consecutive call alternates (period 2, dark census)
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(48.0));
+        assert_eq!(params["param_1"], json!(48.0));
+        assert_eq!(params["list_param"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn murmur_is_refused_with_numbers_when_the_delta_exceeds_the_dial_room() {
+        // bounds 0..100 at neutral 50 → room 50; δ 60 is no ripple
+        let coord = murmuring_coord(60.0);
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        assert!(
+            !coord.murmur(&mut params, 0),
+            "a δ beyond the room murmurs nothing"
+        );
+        assert_eq!(
+            params["param_0"],
+            json!(50.0),
+            "the dial holds neutral — no clamp"
+        );
+    }
+
+    #[test]
+    fn an_integer_dial_rounds_the_delta_and_is_refused_below_one() {
+        // the integer dial: the constraints carry JSON integers, so
+        // fake_upper_bounds reads is_int — the murmur needs δ ≥ 1 step
+        fn integer_dial_coord(delta: f64) -> ProbeCoordinator<Offline> {
+            let stub = CausalStub::with_walk_view(vec![murmur_view(delta); 3]);
+            let cfg = json!({
+                "systemtender": {"type": "bench_generic", "uuid": "test-sender-1"},
+                "settings": {"generic": {"param_0": {"constraints": [{"lower": 0, "upper": 100}]}}},
+                "interference_detection": {
+                    "group": "walktest",
+                    "hold_params": {"param_0": 50},
+                    "push_block_size": 3,
+                    "pause_block_size": 3,
+                    "cooldown_trials": 1,
+                    "refinement_depth": 3,
+                    "walk_policy": Value::Null,
+                    "causal_url": "http://causal.test",
+                },
+            });
+            let coord = make_coord(&cfg, stub);
+            coord.init_characterization().unwrap();
+            coord
+        }
+        // δ 0.4 rounds to 0 — below the one step an integer dial needs
+        let coord = integer_dial_coord(0.4);
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
+        assert!(
+            !coord.murmur(&mut params, 0),
+            "a sub-step δ murmurs nothing"
+        );
+        assert_eq!(params["param_0"], json!(50));
+        // δ 1.2 rounds to 1 — admitted, the value rides at neutral + δ
+        let coord = integer_dial_coord(1.2);
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
+        assert!(coord.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(51.2));
+    }
+
+    #[test]
+    fn no_delta_no_murmur_the_params_are_untouched() {
+        // plain pages only: nothing captured, the murmur door answers
+        // false and the params stand exactly as the decision served them
+        let stub = CausalStub::with_walk_view(vec![finished_view(); 3]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        assert!(!coord.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(50.0));
+    }
 }
 
 #[cfg(test)]
@@ -3007,7 +3381,7 @@ mod room_walk_tests {
     //! DSN-gated: the walk state machine against a real room — the
     //! python suite's state-machine cases, upgraded from the noop DB
     //! to the real tables (CI runs these against the service postgres).
-    use super::walk_tests::{aimed_view, finished_view};
+    use super::walk_tests::{aimed_view, finished_view, murmur_view};
     use super::*;
     use crate::coordinator::db_tests::ROOM;
     use crate::coordinator::{register_interference_systemtender, ProbeCoordinator};
@@ -3516,6 +3890,40 @@ mod room_walk_tests {
         *a.hold_count.borrow_mut() = MAX_HOLD_TRIALS;
         let _ = a.decide_trial(2).unwrap();
         assert_eq!(a.get_state(), CoordState::Idle);
+    }
+
+    // ── the murmur: the period from the sorted-id census rank, latched ──
+
+    #[test]
+    fn the_period_is_two_plus_the_tender_index_latched_at_the_first_murmur() {
+        let Some(dsn) = dsn() else {
+            eprintln!("skipping: LEDGER_TEST_DSN not set");
+            return;
+        };
+        let _room = ROOM.lock().unwrap_or_else(|p| p.into_inner());
+        let http = stub_with_walk_view(vec![murmur_view(2.0); 3]);
+        let cfg = ladder_cfg(json!({"walk_policy": Value::Null})); // the notebook
+        let a = fresh_room(&dsn, &cfg, http, false);
+        // the census: g-a, g-b, g-c, tender-a — sorted, self at rank 3 → period 5
+        for id in ["g-a", "g-b", "g-c"] {
+            register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), id, "walkroom")
+                .unwrap();
+        }
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        // k = 0: the period latches at the first murmur — offset(0,5) = +1
+        assert!(a.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(52.0));
+        // the census changes — a joiner sorts first. The running pattern
+        // never re-phases: a re-latch to rank 4 → period 6 would read
+        // +1 here instead of the period-5 rhythm's −1.
+        register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), "g-0", "walkroom")
+            .unwrap();
+        assert!(a.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(52.0));
+        assert!(a.murmur(&mut params, 2));
+        assert_eq!(params["param_0"], json!(48.0));
+        assert!(a.murmur(&mut params, 3));
+        assert_eq!(params["param_0"], json!(48.0));
     }
 }
 
