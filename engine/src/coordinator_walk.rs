@@ -106,6 +106,16 @@ pub struct UpperBound {
     pub is_int: bool,
 }
 
+/// The murmur's one cell: the period latched at the tender's first
+/// murmur of the run, beside the line last spoken per dial (the
+/// letter's once-per-change log — the murmur line, the room refusal,
+/// the integer refusal, the page's own refusal).
+#[derive(Default)]
+pub(crate) struct MurmurState {
+    pub period: Option<u64>,
+    pub spoken: std::collections::BTreeMap<String, String>,
+}
+
 /// The coordinator's per-trial decision (the python's dict, as a
 /// struct; `params: None` means the worker fails the trial).
 #[derive(Debug, Clone)]
@@ -278,6 +288,16 @@ impl CharWalk {
         match self {
             CharWalk::Ladder(_) => None,
             CharWalk::Notebook(p) => p.murmur_delta(param),
+        }
+    }
+
+    /// The page's own refusal for a dial (see
+    /// [`WalkPolicy::murmur_refusal`]). The legacy ladder never
+    /// carries one.
+    pub fn murmur_refusal(&self, param: &str) -> Option<String> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.murmur_refusal(param),
         }
     }
 
@@ -936,8 +956,89 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// nothing is in force — the dial holds neutral exactly as today.
     /// The page's own refusal (the engine could not offer a delta)
     /// speaks once per change at info.
-    pub fn murmur_delta(&self, _param: &str) -> Option<f64> {
-        todo!("GREEN: δ against the dial's room")
+    pub fn murmur_delta(&self, param: &str) -> Option<f64> {
+        let captured = {
+            let walk = self.char_walk.borrow();
+            walk.as_ref()
+                .map(|w| (w.murmur_delta(param), w.murmur_refusal(param)))
+        };
+        let (delta, page_refusal) = captured?;
+        let Some(delta) = delta else {
+            if let Some(refusal) = page_refusal {
+                self.speak_murmur(
+                    param,
+                    format!("MURMUR refused on {param}: the page says: {refusal}"),
+                );
+            }
+            return None;
+        };
+        let bound = self.param_bounds.borrow().get(param).copied();
+        let neutral = self
+            .get_neutral_params()
+            .and_then(|m| m.get(param).and_then(|v| v.as_f64()));
+        let (Some(bound), Some(neutral)) = (bound, neutral) else {
+            return None;
+        };
+        let room = (bound.upper - neutral).min(neutral - bound.lower);
+        if delta > room {
+            self.speak_murmur(
+                param,
+                format!(
+                    "MURMUR refused on {param}: δ {delta:.4} exceeds the room to its bounds {room:.4}"
+                ),
+            );
+            return None;
+        }
+        if bound.is_int && delta.round() < 1.0 {
+            self.speak_murmur(
+                param,
+                format!(
+                    "MURMUR refused on {param}: δ {delta:.4} rounds to {} — an integer dial needs ≥ 1",
+                    delta.round()
+                ),
+            );
+            return None;
+        }
+        let period = self.murmur_period_latched();
+        self.speak_murmur(
+            param,
+            format!("MURMUR: {param} at ±{delta:.4}, period {period} trials"),
+        );
+        Some(delta)
+    }
+
+    /// The period, latched: at the tender's first murmur of the run the
+    /// sorted-id census rank names the rhythm (2 + rank % 6); a tender
+    /// joining or leaving never re-phases a running pattern. A dark
+    /// census reads solo — index 0.
+    fn murmur_period_latched(&self) -> u64 {
+        if let Some(p) = self.murmur_state.borrow().period {
+            return p;
+        }
+        let ids = self.active_systemtender_ids();
+        let rank = ids
+            .iter()
+            .position(|id| id == &self.systemtender_id)
+            .unwrap_or(0) as u64;
+        let period = Self::murmur_period(rank);
+        self.murmur_state.borrow_mut().period = Some(period);
+        period
+    }
+
+    /// The letter's once-per-change log: the line speaks at info only
+    /// when it differs from the last line spoken for the dial. The
+    /// per-trial detail rides at debug in `murmur` itself.
+    fn speak_murmur(&self, dial: &str, line: String) {
+        let mut state = self.murmur_state.borrow_mut();
+        if state
+            .spoken
+            .get(dial)
+            .map(|last| last != &line)
+            .unwrap_or(true)
+        {
+            log::info!("{line}");
+            state.spoken.insert(dial.to_string(), line);
+        }
     }
 
     /// The murmur itself — ONE call site, the worker's: a WISHLESS
@@ -948,8 +1049,32 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// clamped to [lo, hi]. The period latches at the tender's first
     /// murmur of the run — a tender joining or leaving never re-phases
     /// a running pattern. True when at least one dial murmured.
-    pub fn murmur(&self, _params: &mut Map<String, Value>, _k: u64) -> bool {
-        todo!("GREEN: the murmur rides the hold")
+    pub fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
+        let Some(neutral) = self.get_neutral_params() else {
+            return false;
+        };
+        let period = self.murmur_period_latched();
+        let offset = Self::murmur_offset(k, period);
+        let mut any = false;
+        for (name, value) in params.iter_mut() {
+            let Some(bound) = self.param_bounds.borrow().get(name).copied() else {
+                continue;
+            };
+            let Some(current) = value.as_f64().filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let Some(base) = neutral.get(name).and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(delta) = self.murmur_delta(name) else {
+                continue;
+            };
+            let murmured = (base + delta * offset).clamp(bound.lower, bound.upper);
+            log::debug!("MURMUR: {name} {current:.4} → {murmured:.4} (k {k}, period {period})");
+            *value = num(murmured);
+            any = true;
+        }
+        any
     }
 
     pub(crate) fn override_next_probe(&self) -> Option<Probe> {
