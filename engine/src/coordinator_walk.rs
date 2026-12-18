@@ -262,6 +262,15 @@ impl CharWalk {
         }
     }
 
+    /// The first captured episode in name order — a peek (see
+    /// [`WalkPolicy::aimed_episode`]). The ladder never carries one.
+    pub fn aimed_episode(&self) -> Option<f64> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.aimed_episode(),
+        }
+    }
+
     pub fn refine(&mut self) -> Result<(), WalkError> {
         match self {
             CharWalk::Ladder(w) => {
@@ -2897,6 +2906,28 @@ mod walk_tests {
             coord.idle_wake_pending(),
             "a standing alarm must not be slept through"
         );
+    }
+
+    #[test]
+    fn idle_wake_pending_is_false_for_a_served_episode_and_true_for_a_new_one() {
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),                                    // init: the mandatory read
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5), // init: the status read — the capture
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1234.5), // the rota's read: the same episode re-captures
+            aimed_view("param_0", &[46.0, 50.0, 54.0], 1300.0), // the wake's own walk_pending read: a new episode
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        assert!(coord.arm_aimed(), "the episode arms once");
+        // the same `at` re-captures on the rota's read (the walk is done
+        // — the ask's page read only re-captures)
+        assert!(coord.ask_next_probe().unwrap().is_none());
+        assert!(
+            !coord.idle_wake_pending(),
+            "a served episode's hold must not spin the wake"
+        );
+        // a new episode opens the door again (its page rode the reads)
+        assert!(coord.idle_wake_pending());
     }
 
     // ── tell + refinement (python test_char_tell / test_refinement) ──

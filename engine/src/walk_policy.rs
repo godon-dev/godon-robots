@@ -277,6 +277,14 @@ impl WalkPolicy {
         self.aimed_cell.borrow_mut().take()
     }
 
+    /// The first captured episode in name order — a peek, nothing
+    /// taken: the wake asks whether an UNSERVED episode stands (a
+    /// served episode's page keeps its `aimed` for the whole hold
+    /// window).
+    pub fn aimed_episode(&self) -> Option<f64> {
+        todo!("the aimed episode peek: not yet implemented")
+    }
+
     // ── the policy ───────────────────────────────────────────────────
 
     /// Midpoint of the fattest unresolved bracket across ALL the
@@ -558,15 +566,20 @@ mod tests {
     /// A notebook page the alarm stands on: the walk's own work banked
     /// plus the aimed block (the shape causal's walk-view serves).
     fn aimed_page() -> Value {
+        aimed_page_for("p0")
+    }
+
+    /// The same page for a chosen dial — the multi-dial shapes.
+    fn aimed_page_for(dial: &str) -> Value {
         json!({
             "curves": [{"levels": [50.0, 100.0, 0.0]}],
             "refinement_level": 0,
             "aimed": {
-                "dial": "p0",
+                "dial": dial,
                 "levels": [46.0, 50.0, 54.0],
-                "reason": "RESIDUAL ALARM: r-1 ← p0 moved 3.0σ",
+                "reason": format!("RESIDUAL ALARM: r-1 ← {dial} moved 3.0σ"),
                 "alarm": {
-                    "listener": "r-1", "dial_param": "p0", "direction": "up",
+                    "listener": "r-1", "dial_param": dial, "direction": "up",
                     "at": 1234.5, "since": 1204.5, "dz": 3.0,
                     "gain_old": 1.0, "bar": 0.1, "gain_new": 2.0,
                     "sigma": 0.5, "center": 50.0, "excursion": 4.0
@@ -631,6 +644,60 @@ mod tests {
         p.view("p0").unwrap();
         assert!(!p.aimed_seen(), "the alarm ended — nothing stale is armed");
         assert!(p.take_aimed().is_none());
+    }
+
+    #[test]
+    fn a_plain_page_clears_only_its_own_dial_s_capture() {
+        // two dials: the rota reads p0's aimed page, then p1's plain
+        // page — p1's plainness must not erase p0's standing alarm
+        let t = StubTransport::new(vec![Ok(aimed_page_for("p0")), view_with_levels(&[50.0])]);
+        let p = policy(t);
+        p.view("p0").unwrap();
+        p.view("p1").unwrap();
+        assert!(
+            p.aimed_seen(),
+            "the other dial's plain page must not clear p0's capture"
+        );
+        let a = p.take_aimed().expect("p0's capture survives");
+        assert_eq!(a.dial, "p0");
+        assert_eq!(a.episode, 1234.5);
+        // p0's own plain page clears p0's capture
+        let t = StubTransport::new(vec![
+            Ok(aimed_page_for("p0")),
+            view_with_levels(&[50.0]),
+            view_with_levels(&[12.5]),
+        ]);
+        let p = policy(t);
+        p.view("p0").unwrap();
+        p.view("p1").unwrap();
+        p.view("p0").unwrap();
+        assert!(!p.aimed_seen(), "the alarm ended on p0 — its capture goes");
+    }
+
+    #[test]
+    fn take_aimed_hands_out_in_name_order() {
+        // p1's aimed page read first, p0's second — the takes come in
+        // NAME order (deterministic), never last-read-wins
+        let t = StubTransport::new(vec![Ok(aimed_page_for("p1")), Ok(aimed_page_for("p0"))]);
+        let p = policy(t);
+        p.view("p1").unwrap();
+        p.view("p0").unwrap();
+        let first = p.take_aimed().expect("p0 first — name order");
+        assert_eq!(first.dial, "p0");
+        let second = p.take_aimed().expect("p1 second");
+        assert_eq!(second.dial, "p1");
+        assert!(p.take_aimed().is_none());
+        assert!(!p.aimed_seen());
+    }
+
+    #[test]
+    fn aimed_episode_peeks_without_taking() {
+        let t = StubTransport::new(vec![Ok(aimed_page())]);
+        let p = policy(t);
+        p.view("p0").unwrap();
+        assert_eq!(p.aimed_episode(), Some(1234.5));
+        assert_eq!(p.aimed_episode(), Some(1234.5), "the peek takes nothing");
+        assert!(p.aimed_seen(), "the capture stays after the peek");
     }
 
     #[test]
