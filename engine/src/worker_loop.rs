@@ -885,12 +885,12 @@ pub struct Worker<K: Coordinator> {
     pub rollback_enabled: bool,
     pub heartbeat_interval_secs: f64,
     last_room_heartbeat: Option<Instant>,
-    /// The standing watch (holder ruling, 2026-10-31): the finished
-    /// walk's resting reading (adopted on the first watch sample) and
-    /// its knobs. Drift beyond the band is the watch's event.
-    pub watch_base: Option<f64>,
+    /// The resting cadence's FALLBACK: the pacing between a resting
+    /// tender's trials is the engine's derived idle pause when the page
+    /// carries one; a tender whose page has none yet keeps this number
+    /// (the 10 s constant the murmur's derivation replaced —
+    /// `GODON_WATCH_INTERVAL_SECS`).
     pub watch_interval_secs: f64,
-    pub watch_drift_band: f64,
     /// The iteration's cached walk-complete verdict (read once in
     /// worker_should_continue; the watch and its pacing reuse the
     /// cache — one coordinator read per iteration, the budget the
@@ -1026,16 +1026,13 @@ impl<K: Coordinator> Worker<K> {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(10.0);
 
-        // The standing watch's knobs: the sample cadence and the drift
-        // band (default the wish band's own convention, ±0.05).
+        // The resting cadence's fallback: the sample interval (the
+        // drift band retired with the raw watch — the engine's residual
+        // alarm and the aimed round are the looker now).
         let watch_interval_secs = std::env::var("GODON_WATCH_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(10.0);
-        let watch_drift_band = std::env::var("GODON_WATCH_DRIFT_BAND")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.05);
 
         let push_transport = deps.push_transport.clone();
         let systemtender_id = cfg.systemtender_uuid.clone();
@@ -1074,9 +1071,7 @@ impl<K: Coordinator> Worker<K> {
             rollback_enabled,
             heartbeat_interval_secs,
             last_room_heartbeat: None,
-            watch_base: None,
             watch_interval_secs,
-            watch_drift_band,
             murmur_k: std::cell::Cell::new(0),
             last_walk_complete: false,
             wish: None,
@@ -3312,67 +3307,9 @@ impl<K: Coordinator> Worker<K> {
             log::info!("Trial {trial_number} has None values for objectives: {missing:?}");
         }
 
-        // The standing watch (holder ruling, 2026-10-31): a finished
-        // walk with no wish parks and samples — the tender is the
-        // estate's only looker. Drift off the resting reading is the
-        // watch's event, and its commission (ruled the same night):
-        // the tender re-opens its own walk through the gavel family's
-        // probe override — the sanctioned re-open for finished walks —
-        // re-pricing the coarse bracket around the parked dial.
-        // Bounded by the override's own exhaustion: levels spent ->
-        // walk finishes -> the watch re-arms on the moved base.
-        // (the hold-mode guard keeps the watch out of its own re-walk:
-        // push trials swing the reading by design, and a swing is not
-        // world drift — only resting readings are watch samples)
-        if self.wish.is_none() && coord_state.as_str() == "idle" && detection_mode == "hold" {
-            if let Some(v) = values.first().copied().flatten() {
-                let (new_base, drift) = watch_sample(self.watch_base, v, self.watch_drift_band);
-                self.watch_base = Some(new_base);
-                if let Some(d) = drift {
-                    let dial = params
-                        .iter()
-                        .find(|(_, val)| val.as_f64().is_some())
-                        .map(|(k, val)| (k.clone(), val.as_f64().unwrap_or_default()));
-                    match dial {
-                        Some((name, setting)) => {
-                            let (lo, hi, step) = dial_grid(&self.config, &name);
-                            let mut levels: Vec<f64> = [setting - step, setting, setting + step]
-                                .into_iter()
-                                .filter(|l| *l >= lo && *l <= hi)
-                                .collect();
-                            levels.sort_by(|a, b| {
-                                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            levels.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
-                            if !levels.is_empty() {
-                                self.coordinator.set_probe_override(&name, &levels);
-                                log::info!(
-                                    "WATCH DRIFT: the world moved off the finished map \
-                                     ({d:.4} > band {:.4}) at trial {trial_number} — walk \
-                                     re-opened around {name} at {levels:?}",
-                                    self.watch_drift_band
-                                );
-                            } else {
-                                log::info!(
-                                    "WATCH DRIFT: the world moved off the finished map \
-                                     ({d:.4} > band {:.4}) at trial {trial_number} — no \
-                                     admissible levels for {name}, watch re-based only",
-                                    self.watch_drift_band
-                                );
-                            }
-                        }
-                        None => {
-                            log::info!(
-                                "WATCH DRIFT: the world moved off the finished map \
-                                 ({d:.4} > band {:.4}) at trial {trial_number} — no dial \
-                                 named in this trial's params, watch re-based only",
-                                self.watch_drift_band
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        // The raw watch retired (PR 4): a resting reading drifting off
+        // its base arms nothing here — the engine's residual alarm and
+        // the aimed round are the looker at rest now.
         // The results flush: the noise readout and the effectuation
         // params, ONE transaction (was two). `complete` stays its own
         // transaction at its own place — the rung-7 guard's order.
@@ -3575,48 +3512,6 @@ pub fn beat_with_burst_fn(
             Ok(())
         }
     }
-}
-
-/// The watch sample, pure: (base, value, band) → (new base, drift).
-/// A None base adopts the reading (the finished map's resting point);
-/// a value beyond the band alerts and re-bases — each drift episode
-/// speaks once, then the watch minds the moved world. Quiet readings
-/// never move the base (slow creep accumulates to the band, it does
-/// not reset the ruler).
-pub fn watch_sample(base: Option<f64>, value: f64, band: f64) -> (f64, Option<f64>) {
-    match base {
-        None => (value, None),
-        Some(b) => {
-            let delta = (value - b).abs();
-            if delta > band {
-                (value, Some(delta))
-            } else {
-                (b, None)
-            }
-        }
-    }
-}
-
-/// The dial's coarse grid from its config constraints — (lower,
-/// upper, step), defaults 0/100/25 when the config is silent (the
-/// strain's own convention). The watch's re-open bracket reads its
-/// span from here.
-fn dial_grid(config: &Value, param: &str) -> (f64, f64, f64) {
-    config
-        .get("settings")
-        .and_then(|s| s.get("generic"))
-        .and_then(|g| g.get(param))
-        .and_then(|p| p.get("constraints"))
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first())
-        .map(|c| {
-            (
-                c.get("lower").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                c.get("upper").and_then(|v| v.as_f64()).unwrap_or(100.0),
-                c.get("step").and_then(|v| v.as_f64()).unwrap_or(25.0),
-            )
-        })
-        .unwrap_or((0.0, 100.0, 25.0))
 }
 
 /// One beat into the tender's own state row, its own throwaway
@@ -4424,34 +4319,6 @@ mod tests {
 
     // ─── TestExecuteTrial ───
 
-    #[test]
-    fn watch_sample_adopts_then_alerts_once_per_episode() {
-        // The standing watch's pure sample (holder ruling, 2026-10-31):
-        // first reading adopts the resting base; quiet stays quiet;
-        // beyond-band alerts ONCE and re-bases; slow creep accumulates
-        // to the band instead of resetting the ruler.
-        let (b1, none) = super::watch_sample(None, 0.80, 0.05);
-        assert_eq!(b1, 0.80);
-        assert!(none.is_none());
-        // quiet: base unmoved, no alert
-        let (b2, none) = super::watch_sample(Some(b1), 0.83, 0.05);
-        assert_eq!(b2, 0.80);
-        assert!(none.is_none());
-        // drift beyond band: alerts, re-bases on the moved world
-        let (b3, drift) = super::watch_sample(Some(b2), 0.92, 0.05);
-        assert_eq!(b3, 0.92);
-        assert!((drift.unwrap() - 0.12).abs() < 1e-9);
-        // the moved world is the new quiet
-        let (_, none) = super::watch_sample(Some(b3), 0.93, 0.05);
-        assert!(none.is_none());
-        // creep: +0.02 twice crosses the band on the second step —
-        // accumulated, not forgiven
-        let (c1, _) = super::watch_sample(Some(0.80), 0.82, 0.05);
-        assert_eq!(c1, 0.80);
-        let (_, creep) = super::watch_sample(Some(c1), 0.86, 0.05);
-        assert!(creep.is_some(), "creep accumulates to the band");
-    }
-
     fn park_at_50() -> Decision {
         Decision {
             mode: "hold",
@@ -4464,35 +4331,6 @@ mod tests {
             detection_trial: false,
             ambience_probe: false,
         }
-    }
-
-    #[test]
-    fn watch_drift_reopens_the_walk_through_the_override() {
-        // The watch's commission (ruled 2026-10-31 midnight): drift off
-        // the resting reading under a finished, wishless walk plants
-        // the probe override — the gavel family's sanctioned re-open —
-        // around the parked dial's coarse bracket. First reading
-        // adopts the base; the second drifts 0.12 past a 0.05 band.
-        let ledger = Arc::new(FakeLedger::new().stop_after(2));
-        let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![true, true]);
-        let wmill = FakeWmill::new(vec![
-            Ok(json!({"status": "completed", "successful_changes": 1})),
-            Ok(json!({"status": "completed", "metrics": {"throughput": 0.80}})),
-            Ok(json!({"status": "completed", "successful_changes": 1})),
-            Ok(json!({"status": "completed", "metrics": {"throughput": 0.92}})),
-        ]);
-        let mut w = make_worker(
-            base_config(json!({})),
-            ledger,
-            coord.clone(),
-            wmill,
-            BTreeMap::new(),
-        );
-        w.run().unwrap();
-        let ov = coord.overrides.lock().unwrap();
-        assert_eq!(ov.len(), 1, "drift must plant exactly one override: {ov:?}");
-        assert_eq!(ov[0].0, "param_0");
-        assert_eq!(ov[0].1, vec![25.0, 50.0, 75.0]);
     }
 
     /// The effectuation's answer when every target refused — the all-targets failure
@@ -4646,44 +4484,6 @@ mod tests {
             1,
             "the missing-params trial pays the slice too"
         );
-    }
-
-    #[test]
-    fn watch_samples_even_when_the_walk_notebook_reads_incomplete() {
-        // godon#431 (2026-11-01, measured live): the watch gates were
-        // keyed on last_walk_complete — char_complete()'s verdict —
-        // which reads FALSE on the estate's parked tenders (the
-        // coordinator sits in its own Idle state; the walk notebook's
-        // completion verdict and the coordinator's state are different
-        // truths). The watch never sampled: a live watcher with its
-        // reading three times past the band stayed silent. The gates
-        // now key on the coordinator's idle state — this test IS the
-        // live shape: char_complete false throughout, coordinator
-        // idle, drift decisive → the override must plant.
-        let ledger = Arc::new(FakeLedger::new().stop_after(2));
-        let coord = FakeCoord::new(vec![park_at_50(), park_at_50()], vec![false, false]);
-        let wmill = FakeWmill::new(vec![
-            Ok(json!({"status": "completed", "successful_changes": 1})),
-            Ok(json!({"status": "completed", "metrics": {"throughput": 0.80}})),
-            Ok(json!({"status": "completed", "successful_changes": 1})),
-            Ok(json!({"status": "completed", "metrics": {"throughput": 0.92}})),
-        ]);
-        let mut w = make_worker(
-            base_config(json!({})),
-            ledger,
-            coord.clone(),
-            wmill,
-            BTreeMap::new(),
-        );
-        w.run().unwrap();
-        let ov = coord.overrides.lock().unwrap();
-        assert_eq!(
-            ov.len(),
-            1,
-            "the watch must sample on the coordinator's idle verdict, not the notebook's: {ov:?}"
-        );
-        assert_eq!(ov[0].0, "param_0");
-        assert_eq!(ov[0].1, vec![25.0, 50.0, 75.0]);
     }
 
     // ─── the arming receipt (room 19's wording gap, 2026-11-01) ───
