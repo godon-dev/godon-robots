@@ -324,6 +324,24 @@ impl WalkPolicy {
                         self.aimed_cell.borrow_mut().remove(&aimed_key(&v, param));
                     }
                 }
+                // The murmur's δ and the page's derived idle pause ride
+                // the same reads: the δ per dial (its own entry, its own
+                // clearing), the pause in the one cell — a page without
+                // either clears what it carries nothing for. Nothing
+                // stale is ever applied.
+                let key = aimed_key(&v, param);
+                match murmur_of(&v) {
+                    Some(m) => {
+                        self.murmur_cell.borrow_mut().insert(key.clone(), m);
+                    }
+                    None => {
+                        self.murmur_cell.borrow_mut().remove(&key);
+                    }
+                }
+                match idle_pause_of(&v) {
+                    Some(p) => *self.pause_cell.borrow_mut() = Some(p),
+                    None => *self.pause_cell.borrow_mut() = None,
+                }
                 Ok(v)
             }
             Err(HttpError::Status(code)) => {
