@@ -116,6 +116,30 @@ pub(crate) struct MurmurState {
     pub spoken: std::collections::BTreeMap<String, String>,
 }
 
+/// The murmur's rhythm: the square wave of `period` trials — +1 while
+/// `k % period < period / 2`, else −1. Mean 0 over an even period,
+/// 1/period over an odd one (the odd half-phase leaves one extra +1
+/// per period — tiny, and the tenders' periods differ anyway, so no
+/// two neighbours march in step).
+pub fn murmur_offset(k: u64, period: u64) -> f64 {
+    if period == 0 {
+        return 1.0;
+    }
+    if k % period < period / 2 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The tender's own rhythm from its sorted-id census rank: periods
+/// 2..7 across the group (the chain-2 letter: "period from the
+/// tender's index: 2, 3, 4, 5, 6, 7 trials") — unique ranks without a
+/// coordinator, and a dark census degrades to rank 0.
+pub fn murmur_period(rank: u64) -> u64 {
+    2 + rank % 6
+}
+
 /// The coordinator's per-trial decision (the python's dict, as a
 /// struct; `params: None` means the worker fails the trial).
 #[derive(Debug, Clone)]
@@ -924,30 +948,6 @@ impl<C: Connect> ProbeCoordinator<C> {
 
     // ─── the murmur (PR 4: a dial at rest taps a tiny pattern) ───────
 
-    /// The murmur's rhythm: the square wave of `period` trials — +1
-    /// while `k % period < period / 2`, else −1. Mean 0 over an even
-    /// period, 1/period over an odd one (the odd half-phase leaves one
-    /// extra +1 per period — tiny, and the tenders' periods differ
-    /// anyway, so no two neighbours march in step).
-    pub fn murmur_offset(k: u64, period: u64) -> f64 {
-        if period == 0 {
-            return 1.0;
-        }
-        if k % period < period / 2 {
-            1.0
-        } else {
-            -1.0
-        }
-    }
-
-    /// The tender's own rhythm from its sorted-id census rank: periods
-    /// 2..7 across the group (the chain-2 letter: "period from the
-    /// tender's index: 2, 3, 4, 5, 6, 7 trials") — unique ranks
-    /// without a coordinator, and a dark census degrades to rank 0.
-    pub fn murmur_period(rank: u64) -> u64 {
-        2 + rank % 6
-    }
-
     /// The dial's δ in force: the page's murmur for the dial (the
     /// walk's capture), checked against the dial's ROOM from
     /// `param_bounds`: `room = min(hi − neutral, neutral − lo)`; a δ
@@ -1020,7 +1020,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             .iter()
             .position(|id| id == &self.systemtender_id)
             .unwrap_or(0) as u64;
-        let period = Self::murmur_period(rank);
+        let period = murmur_period(rank);
         self.murmur_state.borrow_mut().period = Some(period);
         period
     }
@@ -1054,7 +1054,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             return false;
         };
         let period = self.murmur_period_latched();
-        let offset = Self::murmur_offset(k, period);
+        let offset = murmur_offset(k, period);
         let mut any = false;
         for (name, value) in params.iter_mut() {
             let Some(bound) = self.param_bounds.borrow().get(name).copied() else {
@@ -3216,9 +3216,7 @@ mod walk_tests {
     #[test]
     fn murmur_offset_is_a_square_wave_of_its_period() {
         for period in 2..=7u64 {
-            let wave: Vec<f64> = (0..2 * period)
-                .map(|k| ProbeCoordinator::<Offline>::murmur_offset(k, period))
-                .collect();
+            let wave: Vec<f64> = (0..2 * period).map(|k| murmur_offset(k, period)).collect();
             // the first period/2 trials up, the rest down — one period, twice
             let (up, down) = wave.split_at(period as usize);
             assert!(
@@ -3242,7 +3240,7 @@ mod walk_tests {
         }
         // and the rank → period map: 2..7 across the group
         for rank in 0..12u64 {
-            let p = ProbeCoordinator::<Offline>::murmur_period(rank);
+            let p = murmur_period(rank);
             assert!((2..=7).contains(&p), "rank {rank} → period {p}");
             assert_eq!(p, 2 + rank % 6);
         }

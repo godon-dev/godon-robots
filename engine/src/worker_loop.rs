@@ -270,6 +270,9 @@ impl<C: Connect> Coordinator for ProbeCoordinator<C> {
     fn idle_wake_pending(&self) -> bool {
         ProbeCoordinator::idle_wake_pending(self)
     }
+    fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
+        ProbeCoordinator::murmur(self, params, k)
+    }
     fn causal_base_url(&self) -> String {
         self.causal_url.clone()
     }
@@ -3137,7 +3140,7 @@ impl<K: Coordinator> Worker<K> {
 
         // Every trial's params arrive shaped from the coordinator —
         // the body never picks settings itself.
-        let params = match decision.params.clone() {
+        let mut params = match decision.params.clone() {
             Some(p) if !p.is_empty() => p,
             _ => {
                 // FAIL to avoid effectuating anything the room did not
@@ -3156,6 +3159,22 @@ impl<K: Coordinator> Worker<K> {
                 return Ok(TrialEnd::Unmeasured); // python's `continue`
             }
         };
+
+        // The murmur (ONE call site): a WISHLESS tender's hold decision
+        // with no probe in hand — the sender's resting dials tap the
+        // engine's derived ripple. Never a probe push or pause (push −
+        // pause keeps its meaning), never under a wish (the wish
+        // outranks; a wish's receiver stays still), never the seek.
+        // The stream row carries the murmured value as applied.
+        let murmured =
+            if self.wish.is_none() && decision.mode == "hold" && decision.probe_param.is_none() {
+                self.coordinator.murmur(&mut params, self.murmur_k.get())
+            } else {
+                false
+            };
+        if murmured {
+            self.murmur_k.set(self.murmur_k.get() + 1);
+        }
 
         let metrics = self.execute_trial(&params)?;
 
@@ -3654,6 +3673,7 @@ fn move_is_mine(mv: &Value, single: bool, systemtender_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator_walk::murmur_offset;
 
     // ─── the spawn-time settings read (config namespace, 2026-11-13) ───
 
@@ -4058,6 +4078,21 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((param.to_string(), levels.to_vec()));
+        }
+        fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
+            // the mirror: every finite numeric dial moves ± the mirror's
+            // δ by the door's own square wave (period 2), and the door's
+            // visit lands in the log
+            let d = *self.murmur_delta_applied.lock().unwrap();
+            let mut any = false;
+            for (_, v) in params.iter_mut() {
+                if let Some(cur) = v.as_f64() {
+                    *v = json!(cur + d * murmur_offset(k, 2));
+                    any = true;
+                }
+            }
+            self.murmurs.lock().unwrap().push((k, params.clone()));
+            any
         }
         fn idle_wake_pending(&self) -> bool {
             *self.aimed_seen.lock().unwrap()
