@@ -800,12 +800,32 @@ pub fn to_attrs_json(value: &Value) -> String {
 
 /// The ledger's one writer, shared: the worker body's attr payloads
 /// and seek returns render through the same bytes the golden fixture's
-/// values pin. `serde_json::to_string` — keys sorted
-/// (`serde_json::Map` is a `BTreeMap`; `serde_json = "1"` carries no
-/// `preserve_order`; if it is ever enabled, this is where the keys
-/// must be re-sorted), compact separators, raw UTF-8.
+/// values pin. `serde_json::to_string` of an explicitly re-sorted
+/// tree — compact separators, raw UTF-8, keys sorted on every level.
+/// The re-sort is not optional: `preserve_order` rides in the build
+/// graph (the strains' default features enable it for `serde_json`),
+/// so `serde_json::Map` keeps insertion order; this writer owns the
+/// order and sorts the keys itself.
 pub fn sorted_json(v: &Value) -> String {
-    serde_json::to_string(v).expect("a Value serializes without error")
+    serde_json::to_string(&sort_keys(v)).expect("a Value serializes without error")
+}
+
+/// A copy of `v` with every object's keys sorted — the writer's own
+/// order, independent of `serde_json`'s `preserve_order` feature.
+fn sort_keys(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), sort_keys(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -1112,7 +1132,7 @@ mod tests {
     fn to_attrs_json_reader_shape() {
         assert_eq!(super::to_attrs_json(&Value::String("raw".into())), "raw");
         let v: Value = serde_json::from_str("{\"z\": 1, \"a\": 2.5}").unwrap();
-        assert_eq!(super::to_attrs_json(&v), "{\"a\": 2.5, \"z\": 1}");
+        assert_eq!(super::to_attrs_json(&v), "{\"a\":2.5,\"z\":1}");
     }
 
     // ─── the golden fixture (cross-language contract) ────────────
