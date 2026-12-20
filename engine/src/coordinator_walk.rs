@@ -3403,12 +3403,6 @@ mod room_walk_tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    fn dsn() -> Option<String> {
-        std::env::var("LEDGER_TEST_DSN")
-            .ok()
-            .filter(|s| !s.is_empty())
-    }
-
     fn raw(dsn: &str, sql: &str) {
         let mut client = postgres::Client::connect(dsn, postgres::NoTls).unwrap();
         client.execute(sql, &[]).unwrap();
@@ -3527,7 +3521,7 @@ mod room_walk_tests {
 
     #[test]
     fn a_finished_walk_re_opens_on_an_aimed_alarm() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3603,7 +3597,7 @@ mod room_walk_tests {
     /// DONE → COOLDOWN → IDLE → park "walk complete" (demand cleared)
     #[test]
     fn full_cycle_to_done_and_quiet_park() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3687,7 +3681,7 @@ mod room_walk_tests {
     /// live peer yields at the cycle boundary; solo walkers never do
     #[test]
     fn quantum_yields_under_contention_only() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3738,7 +3732,7 @@ mod room_walk_tests {
     /// nor counts as a candidate for the rota until it has a level
     #[test]
     fn a_walker_with_nothing_in_hand_leaves_the_lease_free() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3777,7 +3771,7 @@ mod room_walk_tests {
     /// the duty's level
     #[test]
     fn the_dutys_probe_is_taken_with_the_lease() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3820,7 +3814,7 @@ mod room_walk_tests {
     /// and the hold decision carries the sender's lease phase
     #[test]
     fn receiver_holds_from_first_trial_with_phase() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3849,7 +3843,7 @@ mod room_walk_tests {
     /// receiver observations land in the shared table for the sender
     #[test]
     fn receiver_observation_roundtrip() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3883,7 +3877,7 @@ mod room_walk_tests {
     /// MAX_HOLD_TRIALS still bounds a parked receiver (the python cap)
     #[test]
     fn hold_caps_at_max() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3909,7 +3903,7 @@ mod room_walk_tests {
 
     #[test]
     fn the_period_is_two_plus_the_tender_index_latched_at_the_first_murmur() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -3954,7 +3948,7 @@ mod room_walk_tests {
 
     #[test]
     fn the_period_latches_at_the_first_tap_not_the_first_call() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
