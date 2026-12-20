@@ -125,7 +125,9 @@ pub fn murmur_offset(k: u64, period: u64) -> f64 {
     if period == 0 {
         return 1.0;
     }
-    if k % period < period / 2 {
+    // the half-phase in floats: an odd period's ceiling half rides up
+    // (3 of 5 trials +1), which is what makes the mean 1/period there
+    if ((k % period) as f64) < (period as f64) / 2.0 {
         1.0
     } else {
         -1.0
@@ -3216,18 +3218,12 @@ mod walk_tests {
     #[test]
     fn murmur_offset_is_a_square_wave_of_its_period() {
         for period in 2..=7u64 {
-            let wave: Vec<f64> = (0..2 * period).map(|k| murmur_offset(k, period)).collect();
-            // the first period/2 trials up, the rest down — one period, twice
-            let (up, down) = wave.split_at(period as usize);
-            assert!(
-                up.iter().all(|v| *v == 1.0),
-                "period {period}: the first half is +1: {wave:?}"
-            );
-            assert!(
-                down.iter().all(|v| *v == -1.0),
-                "period {period}: the second half is −1: {wave:?}"
-            );
-            let mean = wave.iter().sum::<f64>() / wave.len() as f64;
+            let wave: Vec<f64> = (0..period).map(|k| murmur_offset(k, period)).collect();
+            // the ceiling half of each period rides up: p/2 for an even
+            // period, (p+1)/2 for an odd one — that is the mean's letter
+            let ups = wave.iter().filter(|v| **v == 1.0).count();
+            assert_eq!(ups as u64, period.div_ceil(2), "period {period}: {wave:?}");
+            let mean = wave.iter().sum::<f64>() / period as f64;
             let expected = if period % 2 == 0 {
                 0.0
             } else {
@@ -3904,6 +3900,8 @@ mod room_walk_tests {
         let http = stub_with_walk_view(vec![murmur_view(2.0); 3]);
         let cfg = ladder_cfg(json!({"walk_policy": Value::Null})); // the notebook
         let a = fresh_room(&dsn, &cfg, http, false);
+        // the notebook walk: the murmur capture lands on the init reads
+        a.init_characterization().unwrap();
         // the census: g-a, g-b, g-c, tender-a — sorted, self at rank 3 → period 5
         for id in ["g-a", "g-b", "g-c"] {
             register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), id, "walkroom")
