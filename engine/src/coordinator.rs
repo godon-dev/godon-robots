@@ -957,12 +957,6 @@ pub(crate) mod db_tests {
     use super::*;
     use crate::ledger::DsnConnect;
 
-    fn dsn() -> Option<String> {
-        std::env::var("LEDGER_TEST_DSN")
-            .ok()
-            .filter(|s| !s.is_empty())
-    }
-
     /// The room tests share one postgres and each rebuilds the room:
     /// concurrent DROP/CREATE trips postgres's catalog race
     /// (pg_type duplicate), so the room is serial.
@@ -1025,7 +1019,7 @@ pub(crate) mod db_tests {
 
     #[test]
     fn unparked_peer_blocks_the_acquire() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -1039,7 +1033,7 @@ pub(crate) mod db_tests {
 
     #[test]
     fn acquire_heartbeat_release_cycle() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -1061,7 +1055,7 @@ pub(crate) mod db_tests {
 
     #[test]
     fn fair_share_denies_the_served_peer() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -1085,7 +1079,7 @@ pub(crate) mod db_tests {
 
     #[test]
     fn stale_holder_is_reaped_and_replaced() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
@@ -1106,7 +1100,7 @@ pub(crate) mod db_tests {
 
     #[test]
     fn presence_demand_and_peer_counts() {
-        let Some(dsn) = dsn() else {
+        let Some((dsn, _db)) = crate::ledger::test_db() else {
             eprintln!("skipping: LEDGER_TEST_DSN not set");
             return;
         };
