@@ -1232,19 +1232,47 @@ mod tests {
     // ─── the python-shaped JSON writer ───────────────────────────
 
     #[test]
-    fn py_dumps_matches_python_shape() {
+    fn py_dumps_is_serde_json() {
+        let f: Value = serde_json::from_str("{\"probe_level\": 75.0}").unwrap();
+        assert_eq!(super::pyjson::py_dumps(&f), r#"{"probe_level":75.0}"#);
         let v: Value =
             serde_json::from_str("{\"b\": 1, \"a\": [0.51, 0.49], \"s\": \"x\"}").unwrap();
         assert_eq!(
             super::pyjson::py_dumps(&v),
-            "{\"a\": [0.51, 0.49], \"b\": 1, \"s\": \"x\"}"
+            r#"{"a":[0.51,0.49],"b":1,"s":"x"}"#
         );
-        let f: Value = serde_json::from_str("{\"probe_level\": 75.0}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&f), "{\"probe_level\": 75.0}");
         let e: Value = serde_json::from_str("{\"k\": \"a\\\"b\\\\c\\nd\"}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&e), "{\"k\": \"a\\\"b\\\\c\\nd\"}");
+        assert_eq!(super::pyjson::py_dumps(&e), r#"{"k":"a\"b\\c\nd"}"#);
         let u: Value = serde_json::from_str("{\"u\": \"\\u00e9\"}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&u), "{\"u\": \"\\u00e9\"}");
+        assert_eq!(super::pyjson::py_dumps(&u), "{\"u\":\"é\"}");
+    }
+
+    /// The golden's comparison stands on parsed values, never bytes:
+    /// the dump and the fixture may differ in separators and escapes
+    /// and stand equal once parsed. Outer formatting is not values —
+    /// twins that differ only in separators parse equal — while the
+    /// bytes INSIDE a double-encoded string are values: twins whose
+    /// embedded JSON differs parse different, and that is why the
+    /// fixture regenerates once.
+    #[test]
+    fn the_golden_compares_values() {
+        let spaced = r#"{"observations": "[0.51, 0.49]"}"#;
+        let compact = r#"{"observations":"[0.51, 0.49]"}"#;
+        assert_ne!(spaced, compact);
+        let a: Value = serde_json::from_str(spaced).unwrap();
+        let b: Value = serde_json::from_str(compact).unwrap();
+        assert_eq!(a, b);
+
+        let old_inner = r#"{"observations":"[0.51, 0.49]"}"#;
+        let new_inner = r#"{"observations":"[0.51,0.49]"}"#;
+        let a: Value = serde_json::from_str(old_inner).unwrap();
+        let b: Value = serde_json::from_str(new_inner).unwrap();
+        assert_ne!(a, b);
+
+        let fixture = include_str!("../../tests/unit/fixtures/ledger_golden.json");
+        let parsed: Value = serde_json::from_str(fixture).unwrap();
+        assert!(parsed["trials"].is_array());
+        assert!(parsed["ledger_state"].is_array());
     }
 
     #[test]
