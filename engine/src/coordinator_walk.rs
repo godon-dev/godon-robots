@@ -3908,20 +3908,31 @@ mod room_walk_tests {
                 .unwrap();
         }
         let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
-        // k = 0: the period latches at the first murmur — offset(0,5) = +1
+        // k = 0: the period latches at the first murmur. The float
+        // half-phase rides the ceiling half up: period 5 reads
+        // +, +, +, −, − → 52, 52, 52, 48, 48.
         assert!(a.murmur(&mut params, 0));
         assert_eq!(params["param_0"], json!(52.0));
         // the census changes — a joiner sorts first. The running pattern
         // never re-phases: a re-latch to rank 4 → period 6 would read
-        // +1 here instead of the period-5 rhythm's −1.
+        // −1 here instead of the period-5 rhythm's +1, and −1 at the
+        // restart (k = 5) instead of the +1 the latched rhythm carries.
         register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), "g-0", "walkroom")
             .unwrap();
         assert!(a.murmur(&mut params, 1));
         assert_eq!(params["param_0"], json!(52.0));
         assert!(a.murmur(&mut params, 2));
-        assert_eq!(params["param_0"], json!(48.0));
+        assert_eq!(params["param_0"], json!(52.0));
         assert!(a.murmur(&mut params, 3));
         assert_eq!(params["param_0"], json!(48.0));
+        assert!(a.murmur(&mut params, 4));
+        assert_eq!(params["param_0"], json!(48.0));
+        assert!(a.murmur(&mut params, 5));
+        assert_eq!(
+            params["param_0"],
+            json!(52.0),
+            "the latched period restarts: +1"
+        );
     }
 }
 
