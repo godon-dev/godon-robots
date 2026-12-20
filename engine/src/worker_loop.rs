@@ -46,7 +46,7 @@ use serde_json::{json, Map, Value};
 use crate::coordinator::register_interference_systemtender;
 use crate::coordinator::ProbeCoordinator;
 use crate::coordinator_walk::{CoordError, CoordState, Decision};
-use crate::ledger::{classify, py_dumps, Connect, DbError, TrialLedger, TrialRecord};
+use crate::ledger::{classify, sorted_json, Connect, DbError, TrialLedger, TrialRecord};
 use crate::metrics::{PushTransport, SystemtenderMetricsClient};
 use crate::seek::parse_seek_plan;
 use crate::seek_driver::{Commission, DriverError, SeekDriver, STOP_BUDGET};
@@ -555,7 +555,7 @@ fn number_or_null(v: f64) -> Value {
 /// rendered shape the violation strings carry.
 fn py_float_str(v: f64) -> String {
     if v.is_finite() {
-        py_dumps(&Value::from(v))
+        sorted_json(&Value::from(v))
     } else if v == f64::INFINITY {
         "inf".to_string()
     } else if v == f64::NEG_INFINITY {
@@ -1186,7 +1186,7 @@ impl<K: Coordinator> Worker<K> {
         // Bind the OBJECT (the ledger's stamps() pattern: serde Value +
         // $1::jsonb — the crate's jsonb adaptation encodes the binary
         // form Yugabyte accepts). The previous shape double-encoded:
-        // py_dumps to a STRING, then the bespoke text-bytes wrapper
+        // sorted_json to a STRING, then the bespoke text-bytes wrapper
         // sent it as binary jsonb — Yugabyte's jsonb_recv answered
         // "unsupported jsonb version number 34" (the string's leading
         // quote) on every publish, and the room's standing params
@@ -1613,7 +1613,7 @@ impl<K: Coordinator> Worker<K> {
             "rollback_strategy": self.rollback_config.get("strategy").and_then(|s| s.as_str()).unwrap_or("standard"),
             "version": 0,
         });
-        let _ = self.ledger.state_put(&key, &py_dumps(&initial)); // sorted vs python's insertion order — round-trips, nothing pins these bytes
+        let _ = self.ledger.state_put(&key, &sorted_json(&initial)); // sorted vs python's insertion order — round-trips, nothing pins these bytes
         log::info!(
             "Initialized rollback state for target {}: {initial}",
             self.target_id
@@ -1661,7 +1661,7 @@ impl<K: Coordinator> Worker<K> {
         let key = self.rollback_state_key();
         if let Err(e) = self
             .ledger
-            .state_put(&key, &py_dumps(&Value::Object(new_state.clone())))
+            .state_put(&key, &sorted_json(&Value::Object(new_state.clone())))
         {
             log::info!("rollback state write failed: {e}");
             return false;
@@ -2180,7 +2180,7 @@ impl<K: Coordinator> Worker<K> {
                 return;
             }
         };
-        let payload = py_dumps(&result); // json.dumps(sort_keys=True)
+        let payload = sorted_json(&result); // json.dumps(sort_keys=True)
         let key = format!("seek_return::{wish_id}");
         if let Err(e) = self.retry_op(&format!("ledger.state_put seek_return ({wish_id})"), || {
             self.ledger.state_put(&key, &payload)
@@ -2524,7 +2524,7 @@ impl<K: Coordinator> Worker<K> {
             "wish": state.get("wish"),
             "seek_spend": state.get("seek_spend"),
         });
-        let payload = py_dumps(&instruments);
+        let payload = sorted_json(&instruments);
         let result = self.own_db.connect().and_then(|mut client| {
             let update = "UPDATE systemtender_state SET instruments = $1";
             let param = payload.clone();
@@ -3110,7 +3110,7 @@ impl<K: Coordinator> Worker<K> {
         let mut evidence_stamps = Map::new();
         evidence_stamps.insert(
             "decision".into(),
-            Value::String(py_dumps(&Value::Object(decision_evidence))),
+            Value::String(sorted_json(&Value::Object(decision_evidence))),
         );
         // the observer's stamps
         evidence_stamps.insert("detection_mode".into(), json!(detection_mode));
@@ -3229,7 +3229,7 @@ impl<K: Coordinator> Worker<K> {
             if !readings.is_empty() {
                 readings_stamps.insert(
                     "guardrails".into(),
-                    Value::String(py_dumps(&Value::Object(readings))),
+                    Value::String(sorted_json(&Value::Object(readings))),
                 );
             }
         }
@@ -3256,7 +3256,7 @@ impl<K: Coordinator> Worker<K> {
             if !observation_readings.is_empty() {
                 readings_stamps.insert(
                     "observations".into(),
-                    Value::String(py_dumps(&Value::Object(observation_readings))),
+                    Value::String(sorted_json(&Value::Object(observation_readings))),
                 );
             }
         }
@@ -3315,7 +3315,7 @@ impl<K: Coordinator> Worker<K> {
         // transaction at its own place — the rung-7 guard's order.
         let mut results_stamps = Map::new();
         if !self.last_metric_noise.is_empty() {
-            let noise = py_dumps(&Value::Object(
+            let noise = sorted_json(&Value::Object(
                 self.last_metric_noise
                     .iter()
                     .map(|(k, v)| (k.clone(), json!(v)))
@@ -3326,7 +3326,7 @@ impl<K: Coordinator> Worker<K> {
         // Stash effectuation params with the trial.
         results_stamps.insert(
             "effectuation_params".into(),
-            Value::String(py_dumps(&Value::Object(params.clone()))),
+            Value::String(sorted_json(&Value::Object(params.clone()))),
         );
         self.retry_op(
             &format!("ledger.results flush (trial {trial_number})"),
@@ -5933,7 +5933,7 @@ mod tests {
     fn last_successful_params_reads_stash_and_falls_back() {
         let nested = json!({"heating_setpoints": [11.0, 13.5], "co2_injection": 3.5});
         let (w, _) = dial_worker(vec![trial_with(
-            json!({"effectuation_params": py_dumps(&nested)}),
+            json!({"effectuation_params": sorted_json(&nested)}),
             json!({}),
         )]);
         let got = w.dials.get_last_successful_params().unwrap().unwrap();
@@ -5956,7 +5956,7 @@ mod tests {
             "heating_setpoints": [11.0, 13.5], "co2_injection": 3.5, "vent_openings": [0.5, 0.6]
         });
         let (w, _) = dial_worker(vec![trial_with(
-            json!({"effectuation_params": py_dumps(&template)}),
+            json!({"effectuation_params": sorted_json(&template)}),
             json!({}),
         )]);
         let neutral = w.dials.compute_neutral_params().unwrap().unwrap();
