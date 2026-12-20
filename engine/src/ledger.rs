@@ -848,6 +848,30 @@ mod tests {
     /// file does.
     static LEDGER_ROOM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// The shared database is entered through one door: the tests on
+    /// one postgres — the golden's TRUNCATE-then-snapshot among them —
+    /// must never interleave. This check is structural and
+    /// deterministic: the DSN is read in exactly one place across the
+    /// three sources, the door itself, so a future test that reads it
+    /// directly is red before it can race anyone.
+    #[test]
+    fn every_shared_db_test_takes_the_lock() {
+        let ledger = include_str!("ledger.rs");
+        let coordinator = include_str!("coordinator.rs");
+        let walk = include_str!("coordinator_walk.rs");
+        let needle = "env::var(\"LEDGER_TEST_DSN\")";
+        let in_ledger = ledger.matches(needle).count();
+        let elsewhere = coordinator.matches(needle).count() + walk.matches(needle).count();
+        assert_eq!(
+            elsewhere, 0,
+            "a shared-database test reads the DSN directly — take the door, test_db(), instead"
+        );
+        assert_eq!(
+            in_ledger, 1,
+            "the DSN is read exactly once — inside the door, test_db()"
+        );
+    }
+
     /// The death door's gone-store wordings (designs/2026-10-18):
     /// both live forms of "the store is not there" read as stop;
     /// transient errors never do.
