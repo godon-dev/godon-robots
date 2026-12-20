@@ -1001,7 +1001,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             );
             return None;
         }
-        let period = self.murmur_period_latched();
+        let period = self.murmur_period_in_force();
         self.speak_murmur(
             param,
             format!("MURMUR: {param} at ±{delta:.4}, period {period} trials"),
@@ -1009,11 +1009,13 @@ impl<C: Connect> ProbeCoordinator<C> {
         Some(delta)
     }
 
-    /// The period, latched: at the tender's first murmur of the run the
-    /// sorted-id census rank names the rhythm (2 + rank % 6); a tender
-    /// joining or leaving never re-phases a running pattern. A dark
-    /// census reads solo — index 0.
-    fn murmur_period_latched(&self) -> u64 {
+    /// The period, in force: the latch once the tender has tapped;
+    /// BEFORE the first tap the census is read fresh on every call —
+    /// a tender that boots while the group is still coming up reads
+    /// only itself (rank 0) and must not freeze a solo rhythm a later
+    /// joiner's arrival would have re-ranked. The dark census reads
+    /// solo — index 0, the moment's fallback the latch was meant to be.
+    fn murmur_period_in_force(&self) -> u64 {
         if let Some(p) = self.murmur_state.borrow().period {
             return p;
         }
@@ -1022,9 +1024,7 @@ impl<C: Connect> ProbeCoordinator<C> {
             .iter()
             .position(|id| id == &self.systemtender_id)
             .unwrap_or(0) as u64;
-        let period = murmur_period(rank);
-        self.murmur_state.borrow_mut().period = Some(period);
-        period
+        murmur_period(rank)
     }
 
     /// The letter's once-per-change log: the line speaks at info only
@@ -1049,13 +1049,16 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// key of `params` that is in `param_bounds` and carries a finite
     /// number: `value = neutral + delta · murmur_offset(k, period)`,
     /// clamped to [lo, hi]. The period latches at the tender's first
-    /// murmur of the run — a tender joining or leaving never re-phases
-    /// a running pattern. True when at least one dial murmured.
+    /// TAP — the first dial actually murmured, NOT the first call: a
+    /// boot-time call that finds nothing to tap leaves the latch free,
+    /// so the group's coming-up ranks are never frozen in. Once
+    /// latched, a tender joining or leaving never re-phases a running
+    /// pattern. True when at least one dial murmured.
     pub fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
         let Some(neutral) = self.get_neutral_params() else {
             return false;
         };
-        let period = self.murmur_period_latched();
+        let period = self.murmur_period_in_force();
         let offset = murmur_offset(k, period);
         let mut any = false;
         for (name, value) in params.iter_mut() {
@@ -1071,10 +1074,21 @@ impl<C: Connect> ProbeCoordinator<C> {
             let Some(delta) = self.murmur_delta(name) else {
                 continue;
             };
-            let murmured = (base + delta * offset).clamp(bound.lower, bound.upper);
+            // an integer dial moves in whole steps: the step is
+            // δ.round() (admission already demanded ≥ 1)
+            let step = if bound.is_int { delta.round() } else { delta };
+            let murmured = (base + step * offset).clamp(bound.lower, bound.upper);
             log::debug!("MURMUR: {name} {current:.4} → {murmured:.4} (k {k}, period {period})");
             *value = num(murmured);
             any = true;
+        }
+        if any {
+            // the first tap writes the latch; a call that tapped nothing
+            // leaves the census free for the next one
+            let mut state = self.murmur_state.borrow_mut();
+            if state.period.is_none() {
+                state.period = Some(period);
+            }
         }
         any
     }
@@ -3352,11 +3366,14 @@ mod walk_tests {
             "a sub-step δ murmurs nothing"
         );
         assert_eq!(params["param_0"], json!(50));
-        // δ 1.2 rounds to 1 — admitted, the value rides at neutral + δ
+        // δ 1.2 rounds to 1 — admitted, and the dial moves WHOLE steps:
+        // the step is δ.round(), so the values ride 51 and 49
         let coord = integer_dial_coord(1.2);
         let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
         assert!(coord.murmur(&mut params, 0));
-        assert_eq!(params["param_0"], json!(51.2));
+        assert_eq!(params["param_0"], json!(51.0));
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(49.0));
     }
 
     #[test]
@@ -3932,6 +3949,64 @@ mod room_walk_tests {
             params["param_0"],
             json!(52.0),
             "the latched period restarts: +1"
+        );
+    }
+
+    #[test]
+    fn the_period_latches_at_the_first_tap_not_the_first_call() {
+        let Some(dsn) = dsn() else {
+            eprintln!("skipping: LEDGER_TEST_DSN not set");
+            return;
+        };
+        let _room = ROOM.lock().unwrap_or_else(|p| p.into_inner());
+        // plain pages at init (no capture lands); one murmur page left
+        // in the queue for the manual read after the census changes
+        let http = stub_with_walk_view(vec![finished_view(), finished_view(), murmur_view(2.0)]);
+        let cfg = ladder_cfg(json!({"walk_policy": Value::Null})); // the notebook
+        let a = fresh_room(&dsn, &cfg, http, false);
+        a.init_characterization().unwrap();
+        // the census as the tender boots: g-a, g-b, g-c, tender-a —
+        // self at rank 3, a would-be period 5
+        for id in ["g-a", "g-b", "g-c"] {
+            register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), id, "walkroom")
+                .unwrap();
+        }
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        // the first CALL: nothing captured, nothing tapped — the latch
+        // stays free (no solo rhythm frozen in at boot)
+        assert!(!a.murmur(&mut params, 0));
+        // the census changes BEFORE the first tap: a joiner sorts first,
+        // self drops to rank 4 → period 6. The free latch honors it.
+        register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), "g-0", "walkroom")
+            .unwrap();
+        {
+            // one page read lands the capture (the queue's third page)
+            let walk = a.char_walk.borrow();
+            if let Some(CharWalk::Notebook(p)) = walk.as_ref() {
+                p.view("param_0").unwrap();
+            }
+        }
+        // the first TAP: period 6 in force. The rhythms of 5 and 6 agree
+        // through k = 4; at the restart k = 5 they differ — a frozen
+        // period 5 would read +1 (52), the honored period 6 reads −1.
+        for k in 0..6u64 {
+            assert!(a.murmur(&mut params, k));
+        }
+        assert_eq!(
+            params["param_0"],
+            json!(48.0),
+            "period 6 — honored, not the frozen period 5's restart"
+        );
+        // a census change AFTER the tap never re-phases: h-0 sorts
+        // before tender-a (rank 5 → period 7), the latch holds period 6.
+        // At k = 6 the rhythms differ (+1 at 6, −1 at 7): +1 reads.
+        register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), "h-0", "walkroom")
+            .unwrap();
+        assert!(a.murmur(&mut params, 6));
+        assert_eq!(
+            params["param_0"],
+            json!(52.0),
+            "latched at the tap: period 6 stands"
         );
     }
 }
