@@ -16,13 +16,18 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      update_fixture:
+        description: "Re-cut tests/unit/fixtures/ledger_golden.json (UPDATE_FIXTURE=1) and upload it as an artifact — dispatch-only, never on PRs or the schedule"
+        type: boolean
+        default: false
   schedule:
     # weekly, Monday 03:00 UTC — the kill-rate trend run
     - cron: '0 3 * * 1'
 
 jobs:
   rust-tests:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || inputs.update_fixture == true
     runs-on: ubuntu-latest
 
     services:
@@ -44,21 +49,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: cargo fmt
+        if: github.event_name == 'pull_request'
         run: |
           rustup component add rustfmt
           cargo fmt --check
       - name: cargo clippy
+        if: github.event_name == 'pull_request'
         run: |
           rustup component add clippy
           cargo clippy --all-targets -- -D warnings
       - name: cargo test
+        if: github.event_name == 'pull_request'
         working-directory: .
         run: |
           cargo --version
           cargo test --all
+      - name: Re-cut the golden fixture (dispatch-only)
+        if: inputs.update_fixture == true
+        run: |
+          UPDATE_FIXTURE=1 cargo test -p godon-engine --lib ledger::tests::golden_roundtrip
+      - name: Upload the re-cut fixture (dispatch-only)
+        if: inputs.update_fixture == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledger-golden-fixture
+          path: tests/unit/fixtures/ledger_golden.json
 
   mutants:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && inputs.update_fixture != true
     name: cargo mutants (engine decision surface)
     runs-on: ubuntu-latest
     timeout-minutes: 350
