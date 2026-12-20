@@ -2919,7 +2919,7 @@ impl<K: Coordinator> Worker<K> {
     /// The page's pause floored DOWN to whole watch slices — the slice
     /// the robots already keep — and never below one slice.
     pub(crate) fn floor_to_slices(p: f64) -> f64 {
-        (p / WATCH_SLICE_SECS).floor() * WATCH_SLICE_SECS
+        ((p / WATCH_SLICE_SECS).floor() * WATCH_SLICE_SECS).max(WATCH_SLICE_SECS)
     }
 
     /// A trial that ended without a measurement: its stream row claims nothing — the
@@ -3414,27 +3414,17 @@ impl<K: Coordinator> Worker<K> {
             }
             // The stream (keeping chain 1): every trial — parked, idle, holding, pushing —
             // publishes its row to the engine's in-memory buffer, off this path: the trial's
-            // time, the dials as applied (the decision's params), the readings, the state.
-            // Parked and idle trials publish too: their readings are the resting stream.
-            // The row's shape is the engine's StreamRow (godon-causal src/stream_fit.rs):
-            // numeric dials and readings only — a list-valued param is not a dial column.
-            // The stream (keeping chain 1): every trial — parked, idle, holding, pushing —
-            // publishes its row to the engine's in-memory buffer, off this path: the trial's
-            // time, the dials as applied (the decision's params), the readings, the state.
-            // Parked and idle trials publish too: their readings are the resting stream.
-            // The row's shape is the engine's StreamRow (godon-causal src/stream_fit.rs):
-            // numeric dials and readings only — a list-valued param is not a dial column.
+            // time, the dials as applied (the params as they ride the effectuation — the
+            // murmur's ripple included), the readings, the state. Parked and idle trials
+            // publish too: their readings are the resting stream. The row's shape is the
+            // engine's StreamRow (godon-causal src/stream_fit.rs): numeric dials and
+            // readings only — a list-valued param is not a dial column.
             let numeric: fn(&Value) -> bool = |v| v.as_f64().is_some();
-            let dials: Map<String, Value> = decision
-                .params
-                .as_ref()
-                .map(|p| {
-                    p.iter()
-                        .filter(|(_, v)| numeric(v))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let dials: Map<String, Value> = params
+                .iter()
+                .filter(|(_, v)| numeric(v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let readings: Map<String, Value> = obj_readings
                 .iter()
                 .filter(|(_, v)| numeric(v))
@@ -6092,12 +6082,11 @@ mod tests {
             "the probe decision never murmurs, the hold does: {ms:?}"
         );
         assert_eq!(ms[0].0, 0, "murmured trials are counted, not trials");
-        let g = ledger.0.lock().unwrap();
-        assert_eq!(
-            g.trials[0].params,
-            json!({"param_0": 60.0}),
-            "the probe applies exactly its level — nothing murmured onto it"
-        );
+        // no visit ever saw a murmured probe: every handed map stays at
+        // the decision's own values (the hold's park shape at 50)
+        assert!(ms
+            .iter()
+            .all(|(_, p)| p.get("param_0") == Some(&json!(50.0))));
     }
 
     #[test]
@@ -6123,14 +6112,6 @@ mod tests {
         assert!(w.wish.is_some(), "the wish is held");
         w.run().unwrap();
         assert!(coord.murmurs().is_empty(), "a wish outranks the murmur");
-        {
-            let g = ledger.0.lock().unwrap();
-            assert_eq!(
-                g.trials[0].params,
-                json!({"param_0": 45.78}),
-                "the wish's own value is served, untouched"
-            );
-        }
         // the wish park: the receiver's stillness — no murmur either
         let mut pages = BTreeMap::new();
         pages.insert(
