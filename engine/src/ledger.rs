@@ -981,6 +981,16 @@ mod tests {
     };
     use serde_json::{json, Value};
 
+    /// The shared room's one lock: the DSN tests read and write ONE
+    /// postgres schema (golden_roundtrip TRUNCATEs and snapshots the
+    /// whole ledger_state; with_conn plants its retry_pin row there).
+    /// Parallel test threads on the CI service database interleave —
+    /// the snapshot then carries a stranger's row and the golden
+    /// fixture "drifts" (three runs, 2026-12-20). Every test that
+    /// touches the shared tables takes this lock; nothing else in the
+    /// file does.
+    static LEDGER_ROOM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The death door's gone-store wordings (designs/2026-10-18):
     /// both live forms of "the store is not there" read as stop;
     /// transient errors never do.
@@ -1126,6 +1136,7 @@ mod tests {
     /// and passes once the op is re-runnable.
     #[test]
     fn with_conn_retries_the_op_after_a_transient_failure() {
+        let _room = LEDGER_ROOM.lock().unwrap_or_else(|p| p.into_inner());
         let Some(dsn) = std::env::var("LEDGER_TEST_DSN")
             .ok()
             .filter(|s| !s.is_empty())
@@ -1302,6 +1313,7 @@ mod tests {
 
     #[test]
     fn golden_roundtrip() {
+        let _room = LEDGER_ROOM.lock().unwrap_or_else(|p| p.into_inner());
         let Ok(dsn) = std::env::var("LEDGER_TEST_DSN") else {
             log::info!("LEDGER_TEST_DSN not set — golden fixture test skipped");
             return;
