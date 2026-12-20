@@ -16,10 +16,10 @@
 //! delta, values bound in the same order. Multi-statement verbs run
 //! in one transaction, as psycopg2's implicit BEGIN/COMMIT gave the
 //! python side. JSON that crosses the wire is emitted through the
-//! `sorted_json` writer, so every string this body hands out (stamps
-//! payloads, `state_get` returns) is byte-shaped like python's
-//! `json.dumps(..., sort_keys=True)` — the readers compare strings,
-//! not parsed trees.
+//! `sorted_json` writer — compact separators, keys sorted on every
+//! level, raw UTF-8 — so every string this body hands out (stamps
+//! payloads, `state_get` returns) renders through one writer; the
+//! readers parse, they never compare bytes.
 
 use std::fmt;
 
@@ -790,7 +790,8 @@ impl<C: Connect> TrialRef<C> {
 
 /// Reader-side canonicalization: whatever JSONB returned (an already
 /// decoded object, or a string) becomes the same shape the study era
-/// produced — python's `to_attrs_json`.
+/// produced: a string stands as it stands, anything else renders
+/// through `sorted_json`.
 pub fn to_attrs_json(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -1085,7 +1086,7 @@ mod tests {
         assert_eq!(err.to_string(), "SerializationFailure: SQLSTATE: 40001");
     }
 
-    // ─── the python-shaped JSON writer ───────────────────────────
+    // ─── the writer's bytes and the golden's values ──────────────
 
     #[test]
     fn sorted_json_is_compact_with_sorted_keys() {
