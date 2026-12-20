@@ -16,7 +16,7 @@
 //! delta, values bound in the same order. Multi-statement verbs run
 //! in one transaction, as psycopg2's implicit BEGIN/COMMIT gave the
 //! python side. JSON that crosses the wire is emitted through the
-//! `pyjson` writer, so every string this body hands out (stamps
+//! `sorted_json` writer, so every string this body hands out (stamps
 //! payloads, `state_get` returns) is byte-shaped like python's
 //! `json.dumps(..., sort_keys=True)` — the readers compare strings,
 //! not parsed trees.
@@ -160,7 +160,7 @@ impl From<postgres::Error> for DbError {
     }
 }
 
-/// Payloads are produced by `pyjson` one line above the parse; a
+/// Payloads are produced by `sorted_json` one line above the parse; a
 /// failure here is a writer bug, not a database fault — but it
 /// surfaces through the same error type the verbs speak.
 impl From<serde_json::Error> for DbError {
@@ -561,7 +561,7 @@ impl<C: Connect> TrialLedger<C> {
     /// floats as JSON numbers, pre-serialized JSON strings stay
     /// strings.
     pub fn stamps(&self, number: i64, values: &Map<String, Value>) -> Result<(), DbError> {
-        let payload = pyjson::py_dumps(&Value::Object(values.clone()));
+        let payload = sorted_json(&Value::Object(values.clone()));
         // $1::jsonb types the prepared parameter as jsonb, so the bind
         // is a Value (psycopg2 sent text and let the server cast).
         let payload: Value = serde_json::from_str(&payload)?;
@@ -586,7 +586,7 @@ impl<C: Connect> TrialLedger<C> {
         kind: &str,
         values: &Map<String, Value>,
     ) -> Result<(), DbError> {
-        let payload = pyjson::py_dumps(&Value::Object(values.clone()));
+        let payload = sorted_json(&Value::Object(values.clone()));
         let payload: Value = serde_json::from_str(&payload)?;
         self.with_conn(|tx| {
             tx.execute(
@@ -630,7 +630,7 @@ impl<C: Connect> TrialLedger<C> {
     /// value is a string (call sites serialize); stored JSON-encoded
     /// so readers decode exactly as they decoded study attrs.
     pub fn state_put(&self, key: &str, value: &str) -> Result<(), DbError> {
-        let payload = pyjson::py_dumps(&Value::String(value.to_string()));
+        let payload = sorted_json(&Value::String(value.to_string()));
         let payload: Value = serde_json::from_str(&payload)?;
         self.with_conn(|tx| {
             tx.execute(
@@ -659,7 +659,7 @@ impl<C: Connect> TrialLedger<C> {
                         // a jsonb string scalar comes back raw — the
                         // python original's live isinstance-str branch
                         Value::String(s) => Ok(Some(s)),
-                        v => Ok(Some(pyjson::py_dumps(&v))),
+                        v => Ok(Some(sorted_json(&v))),
                     }
                 }
             }
@@ -794,182 +794,18 @@ impl<C: Connect> TrialRef<C> {
 pub fn to_attrs_json(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
-        v => pyjson::py_dumps(v),
+        v => sorted_json(v),
     }
 }
 
-/// The one python-shaped writer, shared: the worker body's attr
-/// payloads and seek returns render through the same bytes the golden
-/// fixture pins.
-pub use pyjson::py_dumps;
-
-/// Python-shaped JSON, byte-for-byte: keys sorted, separators
-/// `", "` and `": "`, non-ASCII escaped (`ensure_ascii`), floats in
-/// python repr form (`75.0`, never `75`). One writer serves every
-/// JSON string the body emits — stamps payloads, `state_get`
-/// returns, and the golden fixture dump — so all paths carry the
-/// same bytes. `serde_json`'s default (sorted) map underpins this,
-/// but the writer sorts explicitly, so enabling `preserve_order`
-/// elsewhere cannot silently unsort these strings.
-mod pyjson {
-    use serde_json::Value;
-
-    pub fn py_dumps(v: &Value) -> String {
-        let mut out = String::new();
-        write_compact(v, &mut out);
-        out
-    }
-
-    // kept: the indented renderer serves the images readers' format-on-demand
-    #[allow(dead_code)]
-    pub fn py_dumps_indent(v: &Value) -> String {
-        let mut out = String::new();
-        write_indented(v, &mut out, 0);
-        out
-    }
-
-    fn write_compact(v: &Value, out: &mut String) {
-        match v {
-            Value::Null => out.push_str("null"),
-            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => write_number(n, out),
-            Value::String(s) => write_escaped(s, out),
-            Value::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    write_compact(item, out);
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                out.push('{');
-                for (i, (k, x)) in sorted(map).iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    write_escaped(k, out);
-                    out.push_str(": ");
-                    write_compact(x, out);
-                }
-                out.push('}');
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    fn write_indented(v: &Value, out: &mut String, level: usize) {
-        match v {
-            Value::Array(items) if !items.is_empty() => {
-                out.push_str("[\n");
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(",\n");
-                    }
-                    push_indent(out, level + 1);
-                    write_indented(item, out, level + 1);
-                }
-                out.push('\n');
-                push_indent(out, level);
-                out.push(']');
-            }
-            Value::Array(_) => out.push_str("[]"),
-            Value::Object(map) if !map.is_empty() => {
-                out.push_str("{\n");
-                for (i, (k, x)) in sorted(map).iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(",\n");
-                    }
-                    push_indent(out, level + 1);
-                    write_escaped(k, out);
-                    out.push_str(": ");
-                    write_indented(x, out, level + 1);
-                }
-                out.push('\n');
-                push_indent(out, level);
-                out.push('}');
-            }
-            Value::Object(_) => out.push_str("{}"),
-            scalar => write_compact(scalar, out),
-        }
-    }
-
-    fn sorted(map: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
-        let mut keys: Vec<(&String, &Value)> = map.iter().collect();
-        keys.sort_by(|a, b| a.0.cmp(b.0));
-        keys
-    }
-
-    #[allow(dead_code)]
-    fn push_indent(out: &mut String, level: usize) {
-        for _ in 0..level {
-            out.push(' ');
-        }
-    }
-
-    fn write_number(n: &serde_json::Number, out: &mut String) {
-        if let Some(i) = n.as_i64() {
-            out.push_str(&i.to_string());
-        } else if let Some(u) = n.as_u64() {
-            out.push_str(&u.to_string());
-        } else if let Some(f) = n.as_f64() {
-            write_f64(f, out);
-        }
-    }
-
-    /// python's `repr` for the floats this body stores: shortest
-    /// round-trip digits, always a fraction mark (`75.0`), the two
-    /// non-finite spellings `json.dumps` allows. Rust's `Display`
-    /// never uses exponent form; python's repr switches only at
-    /// magnitudes far outside any measured value — a divergence that
-    /// cannot reach the tables this ledger writes.
-    fn write_f64(f: f64, out: &mut String) {
-        if f.is_nan() {
-            out.push_str("NaN");
-            return;
-        }
-        if f.is_infinite() {
-            out.push_str(if f > 0.0 { "Infinity" } else { "-Infinity" });
-            return;
-        }
-        let mut s = format!("{f}");
-        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-            s.push_str(".0");
-        }
-        out.push_str(&s);
-    }
-
-    /// python's `ensure_ascii` escaping: the short forms for quote,
-    /// backslash and whitespace, `\uXXXX` for the rest of the
-    /// non-printable and non-ASCII range, surrogate pairs for the
-    /// astral plane.
-    fn write_escaped(s: &str, out: &mut String) {
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0c}' => out.push_str("\\f"),
-                c if (c as u32) > 0xFFFF => {
-                    let cp = c as u32 - 0x10000;
-                    let hi = 0xD800 + (cp >> 10);
-                    let lo = 0xDC00 + (cp & 0x3FF);
-                    out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
-                }
-                c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
-                    out.push_str(&format!("\\u{:04x}", c as u32));
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-    }
+/// The ledger's one writer, shared: the worker body's attr payloads
+/// and seek returns render through the same bytes the golden fixture's
+/// values pin. `serde_json::to_string` — keys sorted
+/// (`serde_json::Map` is a `BTreeMap`; `serde_json = "1"` carries no
+/// `preserve_order`; if it is ever enabled, this is where the keys
+/// must be re-sorted), compact separators, raw UTF-8.
+pub fn sorted_json(v: &Value) -> String {
+    serde_json::to_string(v).expect("a Value serializes without error")
 }
 
 #[cfg(test)]
@@ -1232,19 +1068,16 @@ mod tests {
     // ─── the python-shaped JSON writer ───────────────────────────
 
     #[test]
-    fn py_dumps_is_serde_json() {
+    fn sorted_json_is_compact_with_sorted_keys() {
         let f: Value = serde_json::from_str("{\"probe_level\": 75.0}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&f), r#"{"probe_level":75.0}"#);
+        assert_eq!(super::sorted_json(&f), r#"{"probe_level":75.0}"#);
         let v: Value =
             serde_json::from_str("{\"b\": 1, \"a\": [0.51, 0.49], \"s\": \"x\"}").unwrap();
-        assert_eq!(
-            super::pyjson::py_dumps(&v),
-            r#"{"a":[0.51,0.49],"b":1,"s":"x"}"#
-        );
+        assert_eq!(super::sorted_json(&v), r#"{"a":[0.51,0.49],"b":1,"s":"x"}"#);
         let e: Value = serde_json::from_str("{\"k\": \"a\\\"b\\\\c\\nd\"}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&e), r#"{"k":"a\"b\\c\nd"}"#);
+        assert_eq!(super::sorted_json(&e), r#"{"k":"a\"b\\c\nd"}"#);
         let u: Value = serde_json::from_str("{\"u\": \"\\u00e9\"}").unwrap();
-        assert_eq!(super::pyjson::py_dumps(&u), "{\"u\":\"é\"}");
+        assert_eq!(super::sorted_json(&u), "{\"u\":\"é\"}");
     }
 
     /// The golden's comparison stands on parsed values, never bytes:
@@ -1273,15 +1106,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(fixture).unwrap();
         assert!(parsed["trials"].is_array());
         assert!(parsed["ledger_state"].is_array());
-    }
-
-    #[test]
-    fn py_dumps_indent_matches_python_shape() {
-        let v = json!({"b": [], "a": {}});
-        assert_eq!(
-            super::pyjson::py_dumps_indent(&v),
-            "{\n \"a\": {},\n \"b\": []\n}"
-        );
     }
 
     #[test]
@@ -1420,7 +1244,7 @@ mod tests {
         assert_eq!(parsed["version"], json!(1));
 
         let dump = canonical_dump(&dsn);
-        let produced = super::pyjson::py_dumps_indent(&dump);
+        let produced = serde_json::to_string_pretty(&dump).expect("a Value renders");
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/unit/fixtures/ledger_golden.json");
         if std::env::var("UPDATE_FIXTURE").is_ok() {
