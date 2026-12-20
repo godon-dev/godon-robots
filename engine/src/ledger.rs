@@ -1137,12 +1137,11 @@ mod tests {
 
     // ─── the golden fixture (cross-language contract) ────────────
     //
-    // Mirrors the python side's test_golden_roundtrip exactly: the
-    // same representative run through the real verbs, dumped in
-    // canonical form, compared byte-for-byte against the committed
-    // artifact — the SAME file the python suite and the godon-images
-    // readers test against. Requires a real postgres
-    // (LEDGER_TEST_DSN; CI provides one).
+    // Mirrors the python era's test_golden_roundtrip: the same
+    // representative run through the real verbs, dumped in canonical
+    // form, compared as VALUES against the committed artifact — the
+    // same file the godon-images readers test against. Requires a
+    // real postgres (LEDGER_TEST_DSN; CI provides one).
 
     fn canonical_dump(dsn: &str) -> Value {
         let mut conn = DsnConnect::new(dsn).unwrap().connect().unwrap();
@@ -1264,19 +1263,20 @@ mod tests {
         assert_eq!(parsed["version"], json!(1));
 
         let dump = canonical_dump(&dsn);
-        let produced = serde_json::to_string_pretty(&dump).expect("a Value renders");
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/unit/fixtures/ledger_golden.json");
         if std::env::var("UPDATE_FIXTURE").is_ok() {
-            std::fs::write(&fixture_path, produced.clone() + "\n").unwrap();
+            let produced = serde_json::to_string_pretty(&dump).expect("a Value renders");
+            std::fs::write(&fixture_path, produced + "\n").unwrap();
             return;
         }
-        let expected = include_str!("../../tests/unit/fixtures/ledger_golden.json");
+        let expected: Value =
+            serde_json::from_str(include_str!("../../tests/unit/fixtures/ledger_golden.json"))
+                .expect("the committed fixture parses — it is values, whatever cut its formatting");
         assert_eq!(
-            produced.trim(),
-            expected.trim(),
-            "golden fixture drift — regenerate with UPDATE_FIXTURE=1 (python side or here) \
-             and copy the artifact to the rust readers' tests"
+            dump, expected,
+            "golden fixture drift — regenerate with UPDATE_FIXTURE=1 (in CI, the \
+             workflow's dispatch input) and copy the artifact to the rust readers' tests"
         );
 
         // The read verbs on the same run: shapes the worker replays
