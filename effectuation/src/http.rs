@@ -384,10 +384,14 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The fake transport's call log: method, url, headers, payload,
+    /// timeout (aliased — the field's shape).
+    type CallLog = Mutex<Vec<(String, String, Vec<(String, String)>, Value, f64)>>;
+
     #[derive(Default)]
     struct FakeHttp {
         response: Option<Result<HttpResponse, HttpErr>>,
-        calls: Mutex<Vec<(String, String, Vec<(String, String)>, Value, f64)>>,
+        calls: CallLog,
     }
 
     impl FakeHttp {

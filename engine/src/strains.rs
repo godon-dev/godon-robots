@@ -104,10 +104,10 @@ mod tests {
                     let _ = strain_bench_greenhouse::validate_config(&config).unwrap();
                 }
                 Strain::BenchMicrogrid => {
-                    let _ = strain_bench_microgrid::validate_config(&config).unwrap();
+                    strain_bench_microgrid::validate_config(&config).unwrap();
                 }
                 Strain::BenchGeneric => {
-                    let _ = strain_bench_generic::validate_config(&config).unwrap();
+                    strain_bench_generic::validate_config(&config).unwrap();
                 }
             }
         }

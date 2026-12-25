@@ -3901,12 +3901,24 @@ mod tests {
     /// they stood (a tuple, aliased — the field's shape).
     type MurmurEcho = (u64, Map<String, Value>);
 
+    /// The fake walk's override log: the dial and its levels (aliased —
+    /// the field's shape).
+    type OverrideLog = Arc<Mutex<Vec<(String, Vec<f64>)>>>;
+    /// The fake worker's observation log: the row id, the params, the
+    /// error (aliased — the field's shape).
+    type ObservationLog = Arc<Mutex<Vec<(i64, Value, Option<String>)>>>;
+    /// The recording transport's call log (aliased — several doors
+    /// share the shape).
+    type StreamCallLog = Arc<Mutex<Vec<(String, String, Value)>>>;
+    /// The recording sleeper: the sleep fn and the durations it saw.
+    type RecordingSleeper = (Arc<dyn Fn(f64) + Send + Sync>, Arc<Mutex<Vec<f64>>>);
+
     #[derive(Clone)]
     struct FakeCoord {
         decisions: Arc<Mutex<VecDeque<Decision>>>,
         char_seq: Arc<Mutex<VecDeque<bool>>>,
-        overrides: Arc<Mutex<Vec<(String, Vec<f64>)>>>,
-        observations: Arc<Mutex<Vec<(i64, Value, Option<String>)>>>,
+        overrides: OverrideLog,
+        observations: ObservationLog,
         durations: Arc<Mutex<Vec<f64>>>,
         /// the coordinator's state the worker reads — Idle unless a test sets it
         state: Arc<Mutex<CoordState>>,
@@ -3965,7 +3977,7 @@ mod tests {
                 .ok_or_else(|| CoordError::Db(DbError::new("no more decisions")))
         }
         fn get_state(&self) -> CoordState {
-            self.state.lock().unwrap().clone()
+            *self.state.lock().unwrap()
         }
         fn get_char_status(&self) -> Value {
             json!({})
@@ -4255,7 +4267,7 @@ mod tests {
 
     /// The first stream row the recording transport received — the publisher thread
     /// posts off the trial's path, so the read waits for it (bounded).
-    fn wait_for_stream_row(calls: &Arc<Mutex<Vec<(String, String, Value)>>>) -> Value {
+    fn wait_for_stream_row(calls: &StreamCallLog) -> Value {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Some((_, _, row)) = calls
@@ -4278,7 +4290,7 @@ mod tests {
     /// the sleeper at its own 10 s cadence (a no-op sleeper makes it spin) — the
     /// checks count the loop's slices, never every entry; a poisoned lock is not a
     /// second panic.
-    fn recording_sleeper() -> (Arc<dyn Fn(f64) + Send + Sync>, Arc<Mutex<Vec<f64>>>) {
+    fn recording_sleeper() -> RecordingSleeper {
         let sleeps = Arc::new(Mutex::new(Vec::new()));
         let sink = sleeps.clone();
         (
@@ -4339,7 +4351,7 @@ mod tests {
         }))
     }
 
-    fn stream_rows(calls: &Arc<Mutex<Vec<(String, String, Value)>>>) -> Vec<Value> {
+    fn stream_rows(calls: &StreamCallLog) -> Vec<Value> {
         calls
             .lock()
             .unwrap()

@@ -436,9 +436,13 @@ mod tests {
         );
     }
 
+    /// The fake transport's log: the method+url and its headers
+    /// (aliased — the field's shape).
+    type GetLog = std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>;
+
     #[derive(Default)]
     struct FakeHttp {
-        gets: std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>,
+        gets: GetLog,
         posts: std::sync::Mutex<Vec<(String, Value)>>,
         script: std::sync::Mutex<VecDeque<Result<WmillResp, String>>>,
     }
@@ -627,11 +631,7 @@ mod tests {
                 let Ok(mut stream) = stream else { break };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
-                loop {
-                    let n = match stream.read(&mut chunk) {
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
+                while let Ok(n) = stream.read(&mut chunk) {
                     if n == 0 {
                         break;
                     }
