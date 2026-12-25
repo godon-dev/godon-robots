@@ -1063,25 +1063,34 @@ impl<C: Connect> ProbeCoordinator<C> {
                 return Some(delta);
             }
             // the ripple does not fit this dial — the promise is
-            // refused with its numbers, the hum is not: it clamps to
-            // the room, an integer dial hums its one whole step
+            // refused with its numbers, the hum is not (never refuse
+            // to hum): it clamps to the room, an integer dial hums
+            // its one whole step
             let line = if delta > room {
                 format!(
                     "MURMUR refused on {param}: δ {delta:.4} exceeds the room to its bounds {room:.4}"
                 )
             } else {
                 format!(
-                    "MURMUR refused on {param}: δ {delta:.4} rounds to {} — an integer dial needs ≥ 1",
-                    delta.round()
+                    "MURMUR refused on {param}: δ {delta:.4} is under one step — the dial taps its whole step"
                 )
             };
             self.speak_murmur(param, MurmurSpeechKey::refused(period), &line);
             // the hum rides the largest tap inside the word — the room
             // for a float dial, the whole step below the word for an
-            // integer one, never a step above the word; none fitting,
-            // the dial holds neutral (the refusal already spoke)
+            // integer one, never a step above the word; a sub-step
+            // word still grants the dial's one whole step (the ruled
+            // word: never silence), a zero room holds neutral
             let word = delta.min(room);
-            let amplitude = if bound.is_int { word.floor() } else { word };
+            let amplitude = if bound.is_int {
+                if room >= 1.0 {
+                    word.floor().max(1.0)
+                } else {
+                    word.floor()
+                }
+            } else {
+                word
+            };
             if amplitude > 0.0 {
                 return Some(amplitude);
             }
@@ -3515,23 +3524,20 @@ mod walk_tests {
             coord.init_characterization().unwrap();
             coord
         }
-        // δ 0.4: no whole step fits inside a 0.4 word — the promise is
-        // refused (once), the dial holds neutral, the latch stays free
+        // δ 0.4 is under one step: the promise is refused once — and the
+        // dial still hums its whole step: never refuse to hum (the ruled
+        // word); the refusal silences nothing
         let coord = integer_dial_coord(murmur_view(0.4));
         let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
         assert!(
-            !coord.murmur(&mut params, 0),
-            "no whole step inside the word — no hum"
+            coord.murmur(&mut params, 0),
+            "a sub-step word hums the whole step — never silence"
         );
-        assert_eq!(params["param_0"], json!(50));
+        assert_eq!(params["param_0"], json!(51.0), "one whole step, not zero");
         assert_eq!(
             coord.murmur_state.borrow().spoken.get("param_0"),
             Some(&MurmurSpeechKey::refused(2)),
-            "the refusal spoke once"
-        );
-        assert!(
-            coord.murmur_state.borrow().period.is_none(),
-            "nothing tapped — the latch stays free"
+            "the sub-step refusal spoke once"
         );
         // δ 1.2 rounds to 1 — admitted, and the dial moves WHOLE steps:
         // the step is δ.round(), so the values ride 51 and 49
