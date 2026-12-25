@@ -1162,11 +1162,12 @@ impl<C: Connect> ProbeCoordinator<C> {
     /// key of `params` that is in `param_bounds` and carries a finite
     /// number: `value = neutral + delta · murmur_offset(k, period)`,
     /// clamped to [lo, hi]. The period latches at the tender's first
-    /// TAP — the first dial actually murmured, NOT the first call: a
-    /// boot-time call that finds nothing to tap leaves the latch free,
-    /// so the group's coming-up ranks are never frozen in. Once
-    /// latched, a tender joining or leaving never re-phases a running
-    /// pattern. True when at least one dial murmured.
+    /// PAGE-WORDed tap — the first dial murmured on the page's word,
+    /// NOT the first call: a boot-time call hums the fallback but
+    /// latches nothing, so a group still coming up re-ranks freely and
+    /// the settled census is what freezes in. Once latched, a tender
+    /// joining or leaving never re-phases a running pattern. True when
+    /// at least one dial murmured.
     pub fn murmur(&self, params: &mut Map<String, Value>, k: u64) -> bool {
         let Some(neutral) = self.get_neutral_params() else {
             return false;
@@ -1174,6 +1175,7 @@ impl<C: Connect> ProbeCoordinator<C> {
         let period = self.murmur_period_in_force();
         let offset = murmur_offset(k, period);
         let mut any = false;
+        let mut worded = false;
         for (name, value) in params.iter_mut() {
             let Some(bound) = self.param_bounds.borrow().get(name).copied() else {
                 continue;
@@ -1187,6 +1189,21 @@ impl<C: Connect> ProbeCoordinator<C> {
             let Some(delta) = self.murmur_delta(name) else {
                 continue;
             };
+            // a page word (delta, ceiling, or the page's refusal) makes
+            // this tap the group's business: only a worded tap latches
+            let from_page = {
+                let walk = self.char_walk.borrow();
+                walk.as_ref()
+                    .map(|w| {
+                        w.murmur_delta(name).is_some()
+                            || w.murmur_ceiling(name).is_some()
+                            || w.murmur_refusal(name).is_some()
+                    })
+                    .unwrap_or(false)
+            };
+            if from_page {
+                worded = true;
+            }
             // an integer dial moves in whole steps: the step is
             // δ.round() (admission already demanded ≥ 1)
             let step = if bound.is_int { delta.round() } else { delta };
@@ -1195,9 +1212,11 @@ impl<C: Connect> ProbeCoordinator<C> {
             *value = num(murmured);
             any = true;
         }
-        if any {
-            // the first tap writes the latch; a call that tapped nothing
-            // leaves the census free for the next one
+        if any && worded {
+            // the first PAGE-WORDed tap writes the latch; a fallback hum
+            // taps but never freezes the group's rhythm — a tender
+            // booting into a forming group keeps the latch free until
+            // the census a real page implies has settled
             let mut state = self.murmur_state.borrow_mut();
             if state.period.is_none() {
                 state.period = Some(period);
@@ -3585,6 +3604,40 @@ mod walk_tests {
     }
 
     #[test]
+    fn a_fallback_hum_taps_but_never_latches_the_rhythm() {
+        // the fallback hum excites the columns but owns no rhythm: the
+        // latch waits for the first PAGE-WORDed tap, so a tender booting
+        // into a forming group never freezes a solo rhythm in
+        let stub = CausalStub::with_walk_view(vec![
+            finished_view(),
+            finished_view(),  // init's two reads — plain pages
+            murmur_view(2.0), // the rota's read lands the page's word
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        // fallback hums, latch free
+        assert!(coord.murmur(&mut params, 0), "the pageless dial hums");
+        assert_eq!(params["param_0"], json!(51.0));
+        assert!(
+            coord.murmur_state.borrow().period.is_none(),
+            "a fallback hum never latches"
+        );
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(49.0));
+        assert!(coord.murmur_state.borrow().period.is_none());
+        // the page's word lands: the first worded tap latches the rhythm
+        let _ = coord.idle_wake_pending();
+        assert!(coord.murmur(&mut params, 2));
+        assert_eq!(params["param_0"], json!(52.0));
+        assert_eq!(
+            coord.murmur_state.borrow().period,
+            Some(2),
+            "latched at the first worded tap"
+        );
+    }
+
+    #[test]
     fn a_pageless_dial_hums_the_fallback() {
         // plain pages only: nothing captured — the dial hums the
         // fallback δ (the first contact stores its rest key silently)
@@ -4301,9 +4354,17 @@ mod room_walk_tests {
                 .unwrap();
         }
         let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
-        // the first CALL: nothing captured, nothing tapped — the latch
-        // stays free (no solo rhythm frozen in at boot)
-        assert!(!a.murmur(&mut params, 0));
+        // the first CALL: no page word yet — the dial hums the fallback
+        // but no page word tapped, so the latch stays free (no solo
+        // rhythm frozen in at boot)
+        assert!(
+            a.murmur(&mut params, 0),
+            "the resting dial hums the fallback"
+        );
+        assert!(
+            a.murmur_state.borrow().period.is_none(),
+            "a fallback hum never latches"
+        );
         // the census changes BEFORE the first tap: a joiner sorts first,
         // self drops to rank 4 → period 6. The free latch honors it.
         register_interference_systemtender(&DsnConnect::new(&dsn).unwrap(), "g-0", "walkroom")
