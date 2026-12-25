@@ -197,10 +197,12 @@ pub fn aimed_of(view: &Value) -> Option<Aimed> {
     })
 }
 
-/// The murmur page's two words, parsed per DIAL page: `delta` — a
+/// The murmur page's three words, parsed per DIAL page: `delta` — a
 /// finite positive number, the smallest admissible ripple the engine
-/// derived for the dial (its ceiling); `refusal` — the engine's page
-/// refusal with its numbers when it cannot offer a delta at all.
+/// derived for the dial (its ceiling); `ceiling` — the largest ripple
+/// that stays tiny on every listener, carried even when the page
+/// refuses (the hum's safe amplitude then); `refusal` — the engine's
+/// page refusal with its numbers when it cannot offer a delta at all.
 /// `murmur` missing or null → None (the dial's cell clears). A delta
 /// that is present but not a finite positive number is a malformed
 /// block: nothing is captured for the dial (the cell clears — no
@@ -208,6 +210,7 @@ pub fn aimed_of(view: &Value) -> Option<Aimed> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MurmurCapture {
     pub delta: Option<f64>,
+    pub ceiling: Option<f64>,
     pub refusal: Option<String>,
 }
 
@@ -223,6 +226,10 @@ pub fn murmur_of(view: &Value) -> Option<MurmurCapture> {
             _ => return None,
         },
     };
+    let ceiling = murmur
+        .get("ceiling")
+        .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0);
     let refusal = murmur
         .get("refusal")
         .and_then(|v| v.as_str())
@@ -231,7 +238,11 @@ pub fn murmur_of(view: &Value) -> Option<MurmurCapture> {
     if delta.is_none() && refusal.is_none() {
         return None;
     }
-    Some(MurmurCapture { delta, refusal })
+    Some(MurmurCapture {
+        delta,
+        ceiling,
+        refusal,
+    })
 }
 
 /// The page's derived idle pause (the engine's three-term min,
@@ -390,6 +401,13 @@ impl WalkPolicy {
             .borrow()
             .get(param)
             .and_then(|m| m.refusal.clone())
+    }
+
+    /// The page's ceiling for the dial — the largest ripple that stays
+    /// tiny on every listener; carried even under the page's refusal
+    /// (the hum's safe amplitude then).
+    pub fn murmur_ceiling(&self, param: &str) -> Option<f64> {
+        self.murmur_cell.borrow().get(param).and_then(|m| m.ceiling)
     }
 
     /// The page's derived idle pause, as of the last page read. None
@@ -1131,13 +1149,19 @@ mod tests {
 
     /// A dial page carrying the murmur block + the derived idle pause.
     fn murmur_page(delta: Value, refusal: Option<&str>) -> Value {
+        murmur_page_with(delta, Value::Null, refusal)
+    }
+
+    /// The same page with the murmur's ceiling set — the safe amplitude
+    /// the page carries beside (or instead of) its delta.
+    fn murmur_page_with(delta: Value, ceiling: Value, refusal: Option<&str>) -> Value {
         json!({
             "curves": [{"levels": [50.0, 100.0, 0.0]}],
             "refinement_level": 0,
             "murmur": {
                 "delta": delta,
                 "floor": Value::Null,
-                "ceiling": Value::Null,
+                "ceiling": ceiling,
                 "refusal": refusal.map(|s| json!(s)).unwrap_or(Value::Null),
             },
             "idle_pause_secs": 2.0,
@@ -1238,5 +1262,46 @@ mod tests {
             "a malformed block is not captured"
         );
         assert_eq!(p.murmur_refusal("p0"), None);
+    }
+
+    #[test]
+    fn the_ceiling_captures_beside_the_delta_and_under_a_refusal() {
+        // the admissible ripple IS the ceiling: both ride together
+        let t = StubTransport::new(vec![Ok(murmur_page_with(json!(2.0), json!(2.5), None))]);
+        let p = policy_over(t, &single_param_bounds(3.0, 100.0, false));
+        p.view("p0").unwrap();
+        assert_eq!(p.murmur_delta("p0"), Some(2.0));
+        assert_eq!(p.murmur_ceiling("p0"), Some(2.5));
+        // a refused page: no delta, the ceiling still captured — the
+        // hum's safe amplitude when the promise is refused
+        let t = StubTransport::new(vec![Ok(murmur_page_with(
+            Value::Null,
+            json!(0.2),
+            Some("floor 0.5000 > ceiling 0.2000: n = 74.6"),
+        ))]);
+        let p = policy_over(t, &single_param_bounds(3.0, 100.0, false));
+        p.view("p0").unwrap();
+        assert_eq!(p.murmur_delta("p0"), None);
+        assert_eq!(p.murmur_ceiling("p0"), Some(0.2));
+        // junk beside a good delta: the delta stands, no ceiling
+        let t = StubTransport::new(vec![Ok(murmur_page_with(json!(1.5), json!("big"), None))]);
+        let p = policy_over(t, &single_param_bounds(3.0, 100.0, false));
+        p.view("p0").unwrap();
+        assert_eq!(p.murmur_delta("p0"), Some(1.5));
+        assert_eq!(p.murmur_ceiling("p0"), None);
+        // a plain page clears the ceiling with the rest of the cell
+        let t = StubTransport::new(vec![
+            Ok(murmur_page_with(json!(1.5), json!(2.0), None)),
+            Ok(view_with_levels(&[50.0, 100.0, 0.0]).unwrap()),
+        ]);
+        let p = policy_over(t, &single_param_bounds(3.0, 100.0, false));
+        p.view("p0").unwrap();
+        assert_eq!(p.murmur_ceiling("p0"), Some(2.0));
+        p.view("p0").unwrap();
+        assert_eq!(
+            p.murmur_ceiling("p0"),
+            None,
+            "the plain page cleared the cell"
+        );
     }
 }
