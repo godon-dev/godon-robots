@@ -1076,11 +1076,16 @@ impl<C: Connect> ProbeCoordinator<C> {
                 )
             };
             self.speak_murmur(param, MurmurSpeechKey::refused(period), &line);
-            return Some(if bound.is_int {
-                1.0_f64.min(room)
-            } else {
-                room
-            });
+            // the hum rides the largest tap inside the word — the room
+            // for a float dial, the whole step below the word for an
+            // integer one, never a step above the word; none fitting,
+            // the dial holds neutral (the refusal already spoke)
+            let word = delta.min(room);
+            let amplitude = if bound.is_int { word.floor() } else { word };
+            if amplitude > 0.0 {
+                return Some(amplitude);
+            }
+            return None;
         }
         if !carries_murmur {
             // the legacy ladder never carries the murmur: silent, as today
@@ -1088,9 +1093,6 @@ impl<C: Connect> ProbeCoordinator<C> {
         }
         // no ripple on the page — the dial hums anyway: the page's
         // ceiling when it carries one, else the fallback
-        let amplitude = page_ceiling
-            .map(|c| c.min(room))
-            .unwrap_or(MURMUR_FALLBACK_DELTA.min(room));
         if let Some(refusal) = page_refusal {
             self.speak_murmur(
                 param,
@@ -1104,7 +1106,16 @@ impl<C: Connect> ProbeCoordinator<C> {
                 &format!("MURMUR: {param} at rest — the murmur leaves"),
             );
         }
-        Some(amplitude)
+        // the safe amplitude: never above the word, and only a tap the
+        // dial's grid can take — an integer dial hums the whole step
+        // below the word; none fitting (or a zero room, a misconfig),
+        // the dial holds neutral and the latch stays free
+        let word = page_ceiling.unwrap_or(MURMUR_FALLBACK_DELTA).min(room);
+        let amplitude = if bound.is_int { word.floor() } else { word };
+        if amplitude > 0.0 {
+            return Some(amplitude);
+        }
+        None
     }
 
     /// The period, in force: the latch once the tender has tapped;
@@ -3461,11 +3472,12 @@ mod walk_tests {
     }
 
     #[test]
-    fn an_integer_dial_rounds_the_delta_and_hums_its_one_step_when_refused() {
+    fn an_integer_dial_hums_whole_steps_inside_the_page_s_word() {
         // the integer dial: the constraints carry JSON integers, so
-        // fake_upper_bounds reads is_int — the murmur needs δ ≥ 1 step
-        fn integer_dial_coord(delta: f64) -> ProbeCoordinator<Offline> {
-            let stub = CausalStub::with_walk_view(vec![murmur_view(delta); 3]);
+        // fake_upper_bounds reads is_int — the tap must be a whole step
+        // INSIDE the page's word, never above it
+        fn integer_dial_coord(page: Value) -> ProbeCoordinator<Offline> {
+            let stub = CausalStub::with_walk_view(vec![page; 3]);
             let cfg = json!({
                 "systemtender": {"type": "bench_generic", "uuid": "test-sender-1"},
                 "settings": {"generic": {"param_0": {"constraints": [{"lower": 0, "upper": 100}]}}},
@@ -3484,23 +3496,27 @@ mod walk_tests {
             coord.init_characterization().unwrap();
             coord
         }
-        // δ 0.4 rounds to 0 — below the one step an integer dial needs:
-        // the promise is refused, the hum rides its one whole step
-        let coord = integer_dial_coord(0.4);
+        // δ 0.4: no whole step fits inside a 0.4 word — the promise is
+        // refused (once), the dial holds neutral, the latch stays free
+        let coord = integer_dial_coord(murmur_view(0.4));
         let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
         assert!(
-            coord.murmur(&mut params, 0),
-            "the refused integer dial still hums"
+            !coord.murmur(&mut params, 0),
+            "no whole step inside the word — no hum"
         );
-        assert_eq!(params["param_0"], json!(51.0), "one whole step");
+        assert_eq!(params["param_0"], json!(50));
         assert_eq!(
             coord.murmur_state.borrow().spoken.get("param_0"),
             Some(&MurmurSpeechKey::refused(2)),
             "the refusal spoke once"
         );
+        assert!(
+            coord.murmur_state.borrow().period.is_none(),
+            "nothing tapped — the latch stays free"
+        );
         // δ 1.2 rounds to 1 — admitted, and the dial moves WHOLE steps:
         // the step is δ.round(), so the values ride 51 and 49
-        let coord = integer_dial_coord(1.2);
+        let coord = integer_dial_coord(murmur_view(1.2));
         let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
         assert!(coord.murmur(&mut params, 0));
         assert_eq!(params["param_0"], json!(51.0));
@@ -3510,6 +3526,62 @@ mod walk_tests {
             coord.murmur_state.borrow().spoken.get("param_0"),
             Some(&MurmurSpeechKey::in_force(2))
         );
+        // a refused page whose ceiling is 2.6: the hum rides TWO — the
+        // whole step below the word, never three above it
+        let coord = integer_dial_coord(refused_murmur_view(2.6, "sub-step only"));
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
+        assert!(coord.murmur(&mut params, 0), "a 2.6 word admits a step");
+        assert_eq!(params["param_0"], json!(52.0), "two, never three");
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&MurmurSpeechKey::refused(2))
+        );
+    }
+
+    #[test]
+    fn a_zero_room_holds_the_dial_and_leaves_the_latch_free() {
+        // a misconfig (the hold parked on a bound → room 0) is not a
+        // hum: the dial holds neutral, nothing taps, the latch stays
+        // free — a no-op tap must not freeze the group's rhythm
+        fn roomless_coord(page: Value) -> ProbeCoordinator<Offline> {
+            let stub = CausalStub::with_walk_view(vec![page; 3]);
+            let cfg = json!({
+                "systemtender": {"type": "bench_generic", "uuid": "test-sender-1"},
+                "settings": {"generic": {"param_0": {"constraints": [{"lower": 0, "upper": 100}]}}},
+                "interference_detection": {
+                    "group": "walktest",
+                    "hold_params": {"param_0": 100},
+                    "push_block_size": 3,
+                    "pause_block_size": 3,
+                    "cooldown_trials": 1,
+                    "refinement_depth": 3,
+                    "walk_policy": Value::Null,
+                    "causal_url": "http://causal.test",
+                },
+            });
+            let coord = make_coord(&cfg, stub);
+            coord.init_characterization().unwrap();
+            coord
+        }
+        // a δ page: the refusal speaks, no hum
+        let coord = roomless_coord(murmur_view(2.0));
+        let mut params = Map::from_iter([("param_0".to_string(), json!(100.0))]);
+        assert!(!coord.murmur(&mut params, 0), "a zero room admits nothing");
+        assert_eq!(params["param_0"], json!(100.0));
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&MurmurSpeechKey::refused(2))
+        );
+        assert!(
+            coord.murmur_state.borrow().period.is_none(),
+            "the latch stays free"
+        );
+        // a pageless dial: nothing to say, nothing to tap
+        let coord = roomless_coord(finished_view());
+        let mut params = Map::from_iter([("param_0".to_string(), json!(100.0))]);
+        assert!(!coord.murmur(&mut params, 0));
+        assert_eq!(params["param_0"], json!(100.0));
+        assert!(coord.murmur_state.borrow().period.is_none());
     }
 
     #[test]
