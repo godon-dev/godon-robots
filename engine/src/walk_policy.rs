@@ -1265,6 +1265,45 @@ mod tests {
     }
 
     #[test]
+    fn the_captured_ceiling_is_finite_positive_or_none() {
+        // the safe amplitude's word, per shape: a ceiling that is not a
+        // finite positive number is no ceiling at all — the cell clears it
+        // (the hum falls back to its own word) while the capture survives
+        // beside the refusal and the delta. The strict boundary is the
+        // point: zero in, nothing out.
+        let refused = "floor 0.5000 > ceiling 0.2000: n = 74.6";
+        let cap = murmur_of(&murmur_page_with(json!(0.3), json!(0.0), None))
+            .expect("a good delta captures beside a zero ceiling");
+        assert_eq!(cap.ceiling, None, "zero is not a ceiling");
+        let cap = murmur_of(&murmur_page_with(json!(0.3), json!(-0.4), None))
+            .expect("a good delta captures beside a negative ceiling");
+        assert_eq!(cap.ceiling, None, "negative is not a ceiling");
+        let cap = murmur_of(&murmur_page_with(json!(0.3), json!(f64::NAN), None))
+            .expect("a good delta captures beside a NaN ceiling");
+        assert_eq!(cap.ceiling, None, "NaN is not a ceiling");
+        let cap = murmur_of(&murmur_page_with(
+            Value::Null,
+            json!(f64::INFINITY),
+            Some(refused),
+        ))
+        .expect("the refusal captures beside an infinite ceiling");
+        assert_eq!(cap.delta, None, "no delta on a refused page");
+        assert_eq!(cap.ceiling, None, "infinite is not a ceiling");
+        assert!(cap.refusal.is_some());
+        let cap = murmur_of(&murmur_page_with(Value::Null, json!(0.0), Some(refused)))
+            .expect("the refusal captures beside a zero ceiling");
+        assert_eq!(
+            cap.ceiling, None,
+            "the boundary is strict: 0.0 is not a ceiling"
+        );
+        assert!(cap.refusal.is_some());
+        let cap = murmur_of(&murmur_page_with(json!(0.3), json!(0.4), None))
+            .expect("the admissible page captures both words");
+        assert_eq!(cap.delta, Some(0.3));
+        assert_eq!(cap.ceiling, Some(0.4));
+    }
+
+    #[test]
     fn the_ceiling_captures_beside_the_delta_and_under_a_refusal() {
         // the admissible ripple IS the ceiling: both ride together
         let t = StubTransport::new(vec![Ok(murmur_page_with(json!(2.0), json!(2.5), None))]);
