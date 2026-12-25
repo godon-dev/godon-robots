@@ -107,13 +107,54 @@ pub struct UpperBound {
 }
 
 /// The murmur's one cell: the period latched at the tender's first
-/// murmur of the run, beside the line last spoken per dial (the
-/// letter's once-per-change log — the murmur line, the room refusal,
-/// the integer refusal, the page's own refusal).
+/// murmur of the run, beside the speech key last spoken per dial (the
+/// once-per-change log — the key is the dial's STATE and the period,
+/// never δ's value).
 #[derive(Default)]
 pub(crate) struct MurmurState {
     pub period: Option<u64>,
-    pub spoken: std::collections::BTreeMap<String, String>,
+    pub spoken: std::collections::BTreeMap<String, MurmurSpeechKey>,
+}
+
+/// The dial's murmur states: in force (the page's ripple rides),
+/// refused (the promise refused with its numbers — the hum rides on),
+/// at rest (the page carries no murmur — the fallback hum rides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MurmurSpeechState {
+    InForce,
+    Refused,
+    Rest,
+}
+
+/// The murmur's speech key: the dial's STATE and the period. The info
+/// line speaks only when this key changes — a dial first comes into
+/// force, it leaves, its period changes; a δ change alone never
+/// re-keys it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MurmurSpeechKey {
+    pub state: MurmurSpeechState,
+    pub period: u64,
+}
+
+impl MurmurSpeechKey {
+    pub fn in_force(period: u64) -> Self {
+        Self {
+            state: MurmurSpeechState::InForce,
+            period,
+        }
+    }
+    pub fn refused(period: u64) -> Self {
+        Self {
+            state: MurmurSpeechState::Refused,
+            period,
+        }
+    }
+    pub fn rest(period: u64) -> Self {
+        Self {
+            state: MurmurSpeechState::Rest,
+            period,
+        }
+    }
 }
 
 /// The murmur's rhythm: the square wave of `period` trials — +1 while
@@ -141,6 +182,12 @@ pub fn murmur_offset(k: u64, period: u64) -> f64 {
 pub fn murmur_period(rank: u64) -> u64 {
     2 + rank % 6
 }
+
+/// The pageless hum's amplitude — the robots' own fallback δ. Derived,
+/// not chosen: it is the bench's resting hum scale (a round's push,
+/// ±12, carries ~144× this excitation — the hum stays tiny); the
+/// murmur door clamps it inside the dial's room.
+pub(crate) const MURMUR_FALLBACK_DELTA: f64 = 1.0;
 
 /// The coordinator's per-trial decision (the python's dict, as a
 /// struct; `params: None` means the worker fails the trial).
@@ -324,6 +371,25 @@ impl CharWalk {
         match self {
             CharWalk::Ladder(_) => None,
             CharWalk::Notebook(p) => p.murmur_refusal(param),
+        }
+    }
+
+    /// The page's ceiling for a dial (see
+    /// [`WalkPolicy::murmur_ceiling`]). The legacy ladder never
+    /// carries one.
+    pub fn murmur_ceiling(&self, param: &str) -> Option<f64> {
+        match self {
+            CharWalk::Ladder(_) => None,
+            CharWalk::Notebook(p) => p.murmur_ceiling(param),
+        }
+    }
+
+    /// Whether this walk's page carries the murmur at all — the
+    /// notebook does, the legacy ladder never does.
+    pub fn carries_murmur(&self) -> bool {
+        match self {
+            CharWalk::Ladder(_) => false,
+            CharWalk::Notebook(_) => true,
         }
     }
 
@@ -950,30 +1016,33 @@ impl<C: Connect> ProbeCoordinator<C> {
 
     // ─── the murmur (PR 4: a dial at rest taps a tiny pattern) ───────
 
-    /// The dial's δ in force: the page's murmur for the dial (the
-    /// walk's capture), checked against the dial's ROOM from
-    /// `param_bounds`: `room = min(hi − neutral, neutral − lo)`; a δ
-    /// beyond the room is refused with the numbers — no clamp hides a
-    /// refusal. An integer dial needs `delta.round() ≥ 1`. None when
-    /// nothing is in force — the dial holds neutral exactly as today.
-    /// The page's own refusal (the engine could not offer a delta)
-    /// speaks once per change at info.
+    /// The dial's amplitude in force. THE HUM NEVER REFUSES TO HUM — it
+    /// refuses only to promise identification. The page's own ripple is
+    /// the amplitude when it fits the dial's room (`room =
+    /// min(hi − neutral, neutral − lo)`; an integer dial needs
+    /// `delta.round() ≥ 1`); a ripple beyond the room hums clamped to
+    /// the room; a refused page hums at the page's ceiling; a pageless
+    /// dial hums the fallback — so every resting dial excites every
+    /// listener's column continuously (the flip-on detector's
+    /// precondition). Every refusal still SPEAKS — once, keyed on the
+    /// dial's state and the period, never on δ's value. None only when
+    /// the dial's bounds or neutral are unknown (no room to hum
+    /// inside), or the walk is the legacy ladder (the murmur is the
+    /// notebook's).
     pub fn murmur_delta(&self, param: &str) -> Option<f64> {
         let captured = {
             let walk = self.char_walk.borrow();
-            walk.as_ref()
-                .map(|w| (w.murmur_delta(param), w.murmur_refusal(param)))
+            walk.as_ref().map(|w| {
+                (
+                    w.murmur_delta(param),
+                    w.murmur_ceiling(param),
+                    w.murmur_refusal(param),
+                    w.carries_murmur(),
+                )
+            })
         };
-        let (delta, page_refusal) = captured?;
-        let Some(delta) = delta else {
-            if let Some(refusal) = page_refusal {
-                self.speak_murmur(
-                    param,
-                    format!("MURMUR refused on {param}: the page says: {refusal}"),
-                );
-            }
-            return None;
-        };
+        let (page_delta, page_ceiling, page_refusal, carries_murmur) =
+            captured.unwrap_or((None, None, None, false));
         let bound = self.param_bounds.borrow().get(param).copied();
         let neutral = self
             .get_neutral_params()
@@ -982,31 +1051,60 @@ impl<C: Connect> ProbeCoordinator<C> {
             return None;
         };
         let room = (bound.upper - neutral).min(neutral - bound.lower);
-        if delta > room {
-            self.speak_murmur(
-                param,
+        let period = self.murmur_period_in_force();
+        if let Some(delta) = page_delta {
+            if delta <= room && (!bound.is_int || delta.round() >= 1.0) {
+                // in force — the page's own ripple
+                self.speak_murmur(
+                    param,
+                    MurmurSpeechKey::in_force(period),
+                    &format!("MURMUR: {param} at ±{delta:.4}, period {period} trials"),
+                );
+                return Some(delta);
+            }
+            // the ripple does not fit this dial — the promise is
+            // refused with its numbers, the hum is not: it clamps to
+            // the room, an integer dial hums its one whole step
+            let line = if delta > room {
                 format!(
                     "MURMUR refused on {param}: δ {delta:.4} exceeds the room to its bounds {room:.4}"
-                ),
-            );
-            return None;
-        }
-        if bound.is_int && delta.round() < 1.0 {
-            self.speak_murmur(
-                param,
+                )
+            } else {
                 format!(
                     "MURMUR refused on {param}: δ {delta:.4} rounds to {} — an integer dial needs ≥ 1",
                     delta.round()
-                ),
-            );
+                )
+            };
+            self.speak_murmur(param, MurmurSpeechKey::refused(period), &line);
+            return Some(if bound.is_int {
+                1.0_f64.min(room)
+            } else {
+                room
+            });
+        }
+        if !carries_murmur {
+            // the legacy ladder never carries the murmur: silent, as today
             return None;
         }
-        let period = self.murmur_period_in_force();
-        self.speak_murmur(
-            param,
-            format!("MURMUR: {param} at ±{delta:.4}, period {period} trials"),
-        );
-        Some(delta)
+        // no ripple on the page — the dial hums anyway: the page's
+        // ceiling when it carries one, else the fallback
+        let amplitude = page_ceiling
+            .map(|c| c.min(room))
+            .unwrap_or(MURMUR_FALLBACK_DELTA.min(room));
+        if let Some(refusal) = page_refusal {
+            self.speak_murmur(
+                param,
+                MurmurSpeechKey::refused(period),
+                &format!("MURMUR refused on {param}: the page says: {refusal}"),
+            );
+        } else {
+            self.speak_murmur(
+                param,
+                MurmurSpeechKey::rest(period),
+                &format!("MURMUR: {param} at rest — the murmur leaves"),
+            );
+        }
+        Some(amplitude)
     }
 
     /// The period, in force: the latch once the tender has tapped;
@@ -1027,20 +1125,24 @@ impl<C: Connect> ProbeCoordinator<C> {
         murmur_period(rank)
     }
 
-    /// The letter's once-per-change log: the line speaks at info only
-    /// when it differs from the last line spoken for the dial. The
-    /// per-trial detail rides at debug in `murmur` itself.
-    fn speak_murmur(&self, dial: &str, line: String) {
+    /// The once-per-change log, keyed on the dial's STATE and the
+    /// period — never on δ's value: the line speaks only when the key
+    /// changes (the dial first comes into force, it leaves, its period
+    /// changes); a δ change alone re-keys nothing. A FIRST contact at
+    /// rest stores the key silently — the fallback hum needs no
+    /// announcement; every later change speaks. The per-trial detail
+    /// rides at debug in `murmur` itself.
+    fn speak_murmur(&self, dial: &str, key: MurmurSpeechKey, line: &str) {
         let mut state = self.murmur_state.borrow_mut();
-        if state
-            .spoken
-            .get(dial)
-            .map(|last| last != &line)
-            .unwrap_or(true)
-        {
-            log::info!("{line}");
-            state.spoken.insert(dial.to_string(), line);
+        if state.spoken.get(dial) == Some(&key) {
+            return;
         }
+        let first_contact_at_rest =
+            !state.spoken.contains_key(dial) && key.state == MurmurSpeechState::Rest;
+        if !first_contact_at_rest {
+            log::info!("{line}");
+        }
+        state.spoken.insert(dial.to_string(), key);
     }
 
     /// The murmur itself — ONE call site, the worker's: a WISHLESS
@@ -2173,7 +2275,7 @@ mod walk_tests {
         let mut hold = Map::new();
         let mut settings = Map::new();
         for (name, lo, hi, _is_int) in params {
-            hold.insert(name.to_string(), json!(((lo + hi) / 2.0) as f64));
+            hold.insert(name.to_string(), json!((lo + hi) / 2.0));
             settings.insert(
                 name.to_string(),
                 json!({"constraints": [{"lower": lo, "upper": hi}]}),
@@ -2384,6 +2486,22 @@ mod walk_tests {
                 "floor": Value::Null,
                 "ceiling": Value::Null,
                 "refusal": Value::Null
+            },
+            "idle_pause_secs": 2.0
+        })
+    }
+
+    /// The notebook's refusal page: no delta, the ceiling the hum can
+    /// safely ride, the page's word on why it cannot promise.
+    pub(crate) fn refused_murmur_view(ceiling: f64, note: &str) -> Value {
+        json!({
+            "curves": [{"levels": [50.0, 100.0, 0.0]}],
+            "refinement_level": 0,
+            "murmur": {
+                "delta": Value::Null,
+                "floor": Value::Null,
+                "ceiling": ceiling,
+                "refusal": format!("floor 0.5000 > ceiling {ceiling:.4}: {note}")
             },
             "idle_pause_secs": 2.0
         })
@@ -3319,23 +3437,31 @@ mod walk_tests {
     }
 
     #[test]
-    fn murmur_is_refused_with_numbers_when_the_delta_exceeds_the_dial_room() {
-        // bounds 0..100 at neutral 50 → room 50; δ 60 is no ripple
+    fn the_room_refusal_clamps_the_hum_to_the_room_and_speaks_once() {
+        // bounds 0..100 at neutral 50 → room 50; the page's δ 60 is no
+        // ripple — the promise is refused, the hum is not: it rides the
+        // room, the clamp keeps it at the bound
         let coord = murmuring_coord(60.0);
         let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
-        assert!(
-            !coord.murmur(&mut params, 0),
-            "a δ beyond the room murmurs nothing"
-        );
+        assert!(coord.murmur(&mut params, 0), "the refused dial still hums");
+        assert_eq!(params["param_0"], json!(100.0), "the hum rides the room");
+        let refused = MurmurSpeechKey::refused(2);
         assert_eq!(
-            params["param_0"],
-            json!(50.0),
-            "the dial holds neutral — no clamp"
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&refused),
+            "the refusal spoke, keyed on the state and the period"
+        );
+        // the same refusal again: the key stands — no second speak
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(0.0));
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&refused)
         );
     }
 
     #[test]
-    fn an_integer_dial_rounds_the_delta_and_is_refused_below_one() {
+    fn an_integer_dial_rounds_the_delta_and_hums_its_one_step_when_refused() {
         // the integer dial: the constraints carry JSON integers, so
         // fake_upper_bounds reads is_int — the murmur needs δ ≥ 1 step
         fn integer_dial_coord(delta: f64) -> ProbeCoordinator<Offline> {
@@ -3358,14 +3484,20 @@ mod walk_tests {
             coord.init_characterization().unwrap();
             coord
         }
-        // δ 0.4 rounds to 0 — below the one step an integer dial needs
+        // δ 0.4 rounds to 0 — below the one step an integer dial needs:
+        // the promise is refused, the hum rides its one whole step
         let coord = integer_dial_coord(0.4);
         let mut params = Map::from_iter([("param_0".to_string(), json!(50))]);
         assert!(
-            !coord.murmur(&mut params, 0),
-            "a sub-step δ murmurs nothing"
+            coord.murmur(&mut params, 0),
+            "the refused integer dial still hums"
         );
-        assert_eq!(params["param_0"], json!(50));
+        assert_eq!(params["param_0"], json!(51.0), "one whole step");
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&MurmurSpeechKey::refused(2)),
+            "the refusal spoke once"
+        );
         // δ 1.2 rounds to 1 — admitted, and the dial moves WHOLE steps:
         // the step is δ.round(), so the values ride 51 and 49
         let coord = integer_dial_coord(1.2);
@@ -3374,18 +3506,149 @@ mod walk_tests {
         assert_eq!(params["param_0"], json!(51.0));
         assert!(coord.murmur(&mut params, 1));
         assert_eq!(params["param_0"], json!(49.0));
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&MurmurSpeechKey::in_force(2))
+        );
     }
 
     #[test]
-    fn no_delta_no_murmur_the_params_are_untouched() {
-        // plain pages only: nothing captured, the murmur door answers
-        // false and the params stand exactly as the decision served them
+    fn a_pageless_dial_hums_the_fallback() {
+        // plain pages only: nothing captured — the dial hums the
+        // fallback δ (the first contact stores its rest key silently)
         let stub = CausalStub::with_walk_view(vec![finished_view(); 3]);
         let coord = make_coord(&one_param_notebook(), stub);
         coord.init_characterization().unwrap();
         let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
-        assert!(!coord.murmur(&mut params, 0));
-        assert_eq!(params["param_0"], json!(50.0));
+        assert!(coord.murmur(&mut params, 0), "the pageless dial hums");
+        assert_eq!(params["param_0"], json!(51.0), "the fallback δ");
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&MurmurSpeechKey::rest(2))
+        );
+        // the rhythm alternates around neutral (period 2, dark census)
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(49.0));
+    }
+
+    #[test]
+    fn a_refused_page_hums_at_its_ceiling_and_the_refusal_speaks_once() {
+        let stub = CausalStub::with_walk_view(vec![
+            refused_murmur_view(
+                0.2,
+                "the alarm needs k² samples within X at this rate — n = 74.6",
+            ),
+            refused_murmur_view(
+                0.2,
+                "the alarm needs k² samples within X at this rate — n = 74.6",
+            ),
+            refused_murmur_view(
+                0.3,
+                "the alarm needs k² samples within X at this rate — n = 61.2",
+            ),
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        let refused = MurmurSpeechKey::refused(2);
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        assert!(coord.murmur(&mut params, 0));
+        assert_eq!(
+            params["param_0"],
+            json!(50.2),
+            "the hum rides the page's ceiling"
+        );
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&refused)
+        );
+        // the same refusal again: no re-speak
+        assert!(coord.murmur(&mut params, 1));
+        assert_eq!(params["param_0"], json!(49.8));
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&refused)
+        );
+        // a different refusal, a different ceiling: the hum moves with
+        // the ceiling and the KEY STANDS — a δ change alone never speaks
+        let _ = coord.idle_wake_pending();
+        assert!(coord.murmur(&mut params, 2));
+        assert_eq!(params["param_0"], json!(50.3));
+        assert_eq!(
+            coord.murmur_state.borrow().spoken.get("param_0"),
+            Some(&refused),
+            "the key never carries δ"
+        );
+    }
+
+    #[test]
+    fn the_murmur_speaks_only_at_force_leave_and_period_change() {
+        let stub = CausalStub::with_walk_view(vec![
+            murmur_view(2.0),
+            murmur_view(2.0), // init's two reads
+            murmur_view(3.0), // the rota's read: a δ change alone
+            finished_view(),  // the murmur leaves the page
+            murmur_view(4.0), // it comes into force again
+        ]);
+        let coord = make_coord(&one_param_notebook(), stub);
+        coord.init_characterization().unwrap();
+        let mut params = Map::from_iter([("param_0".to_string(), json!(50.0))]);
+        // one murmur step: returns the speech key it left standing
+        let spoken_at = |coord: &ProbeCoordinator<Offline>,
+                         params: &mut Map<String, Value>,
+                         k: u64|
+         -> MurmurSpeechKey {
+            assert!(coord.murmur(params, k), "the dial hums at every step");
+            coord
+                .murmur_state
+                .borrow()
+                .spoken
+                .get("param_0")
+                .copied()
+                .expect("the dial's speech key stands")
+        };
+        let mut keys = Vec::new();
+        // in force — the first speak
+        keys.push(spoken_at(&coord, &mut params, 0));
+        assert_eq!(keys.last(), Some(&MurmurSpeechKey::in_force(2)));
+        assert_eq!(params["param_0"], json!(52.0));
+        // the same force: no speak
+        keys.push(spoken_at(&coord, &mut params, 1));
+        assert_eq!(params["param_0"], json!(48.0));
+        // the rota's read lands δ 3.0 — a δ change alone does not speak
+        let _ = coord.idle_wake_pending();
+        keys.push(spoken_at(&coord, &mut params, 2));
+        assert_eq!(keys.last(), Some(&MurmurSpeechKey::in_force(2)));
+        assert_eq!(params["param_0"], json!(53.0));
+        // the period moves (the latch): the key moves with it — a speak
+        coord.murmur_state.borrow_mut().period = Some(5);
+        keys.push(spoken_at(&coord, &mut params, 3));
+        assert_eq!(keys.last(), Some(&MurmurSpeechKey::in_force(5)));
+        // the murmur leaves the page: the leave speaks, the dial hums
+        // the fallback on
+        let _ = coord.idle_wake_pending();
+        keys.push(spoken_at(&coord, &mut params, 4));
+        assert_eq!(keys.last(), Some(&MurmurSpeechKey::rest(5)));
+        // at rest: no speak
+        keys.push(spoken_at(&coord, &mut params, 5));
+        // back in force at a new δ: the speak
+        let _ = coord.idle_wake_pending();
+        keys.push(spoken_at(&coord, &mut params, 6));
+        assert_eq!(keys.last(), Some(&MurmurSpeechKey::in_force(5)));
+        assert_eq!(params["param_0"], json!(54.0));
+        // ONLY those: force, period change, leave, force — four speaks,
+        // every other step's key unmoved
+        assert_eq!(
+            keys,
+            vec![
+                MurmurSpeechKey::in_force(2),
+                MurmurSpeechKey::in_force(2),
+                MurmurSpeechKey::in_force(2),
+                MurmurSpeechKey::in_force(5),
+                MurmurSpeechKey::rest(5),
+                MurmurSpeechKey::rest(5),
+                MurmurSpeechKey::in_force(5),
+            ]
+        );
     }
 }
 
