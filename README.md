@@ -6,7 +6,7 @@ The robot runtime of godon: autonomous workers that tend live systems — probin
 
 One robot = one lease-holder on a live system. Its day is a cycle of bounded trials:
 
-- **Walk** — own-work trials: sweep a parameter axis step by step to map the system's response curve. Walks feed the atlas — the connectome of the system. Guardrails are checked before and after every push; rollback restores the prior state.
+- **Walk** — own-work trials: sweep a parameter axis step by step to map the system's response curve. Walks feed the atlas — the wirkwit, the system's measured map. Guardrails are checked before and after every push; rollback restores the prior state.
 - **Hold** — stand still during another robot's walk: interference detection needs quiet receivers.
 - **Pause** — rest at the neutral point between pushes; the target becomes a sensor, not an actuator.
 
